@@ -126,28 +126,35 @@ function classifyRawFlight(f) {
 }
 
 /**
- * 通过外部 Cloudflare Worker 透传端点拉取实时 OpenSky + adsb.fi 原始数据并在浏览器端完成分类合并
+ * 通过外部 Cloudflare Worker 透传端点拉取实时 OpenSky + adsb.lol/adsb.fi 原始数据并在浏览器端完成分类合并；
+ * 若 OpenSky 机房匿名限流而军用实时源可用，则自动将实时军机与民航快照无缝融合，且缩短超时避免界面长时间转圈。
  */
-async function fetchLiveFlightsViaWorker(apiBase) {
-  const [milRes, osRes] = await Promise.allSettled([
+async function fetchLiveFlightsViaWorker(apiBase, snapshotUrl) {
+  const [milRes, osRes, snapRes] = await Promise.allSettled([
     fetch(`${apiBase}/api/raw/adsbfi-mil`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(9500),
     }),
     fetch(`${apiBase}/api/raw/opensky`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(9500),
+    }),
+    fetch(snapshotUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
     }),
   ]);
 
   const seenHex = new Set();
   const allRaw = [];
   let hasOpenSkyLive = false;
+  let hasMilLive = false;
 
   if (milRes.status === "fulfilled" && milRes.value.ok) {
     try {
       const data = await milRes.value.json();
-      if (Array.isArray(data?.ac)) {
+      if (Array.isArray(data?.ac) && data.ac.length > 0) {
+        hasMilLive = true;
         for (const item of data.ac) {
           const hex = (item.hex || "").toLowerCase().trim();
           if (hex && !seenHex.has(hex)) {
@@ -187,37 +194,79 @@ async function fetchLiveFlightsViaWorker(apiBase) {
     } catch {}
   }
 
-  if (!hasOpenSkyLive || allRaw.length < 200) {
-    return null;
+  let snapshotData = null;
+  if (snapRes.status === "fulfilled" && snapRes.value.ok) {
+    try {
+      snapshotData = await snapRes.value.json();
+    } catch {}
   }
 
-  const commercial = [];
-  const privateFl = [];
-  const jets = [];
-  const military = [];
-  for (const raw of allRaw) {
-    const f = classifyRawFlight(raw);
-    if (!f) continue;
-    if (f.category === "military") military.push(f);
-    else if (f.category === "jet") jets.push(f);
-    else if (f.category === "private") privateFl.push(f);
-    else commercial.push(f);
+  // 情况 A：OpenSky 全量实时成功 → 返回 100% 实时全球航班
+  if (hasOpenSkyLive && allRaw.length >= 200) {
+    const commercial = [];
+    const privateFl = [];
+    const jets = [];
+    const military = [];
+    for (const raw of allRaw) {
+      const f = classifyRawFlight(raw);
+      if (!f) continue;
+      if (f.category === "military") military.push(f);
+      else if (f.category === "jet") jets.push(f);
+      else if (f.category === "private") privateFl.push(f);
+      else commercial.push(f);
+    }
+    if (commercial.length > 0) {
+      return normalizeFlightsPayload(
+        {
+          commercial_flights: commercial,
+          private_flights: privateFl,
+          private_jets: jets,
+          military_flights: military,
+          total: allRaw.length,
+          source: "Live ADS-B",
+          timestamp: new Date().toISOString(),
+        },
+        "live",
+      );
+    }
   }
 
-  if (commercial.length === 0) return null;
+  // 情况 B：实时军机成功 + 民航快照兜底（实时替换军机图层且零白屏等待）
+  if (hasMilLive && snapshotData) {
+    const liveMil = [];
+    for (const raw of allRaw) {
+      const f = classifyRawFlight(raw);
+      if (f) {
+        f.category = "military";
+        liveMil.push(f);
+      }
+    }
+    if (liveMil.length > 0) {
+      const comm = Array.isArray(snapshotData.commercial_flights) ? snapshotData.commercial_flights : [];
+      const priv = Array.isArray(snapshotData.private_flights) ? snapshotData.private_flights : [];
+      const jets = Array.isArray(snapshotData.private_jets) ? snapshotData.private_jets : [];
+      return normalizeFlightsPayload(
+        {
+          commercial_flights: comm,
+          private_flights: priv,
+          private_jets: jets,
+          military_flights: liveMil,
+          total: comm.length + priv.length + jets.length + liveMil.length,
+          source: "Live Mil + Snapshot",
+          timestamp: new Date().toISOString(),
+        },
+        "live",
+      );
+    }
+  }
 
-  return normalizeFlightsPayload(
-    {
-      commercial_flights: commercial,
-      private_flights: privateFl,
-      private_jets: jets,
-      military_flights: military,
-      total: allRaw.length,
-      source: "Live ADS-B",
-      timestamp: new Date().toISOString(),
-    },
-    "live",
-  );
+  // 情况 C：回退静态快照
+  if (snapshotData) {
+    const fallback = normalizeFlightsPayload(snapshotData, "snapshot");
+    if (fallback.total > 0) return fallback;
+  }
+
+  return null;
 }
 
 /**
@@ -248,9 +297,9 @@ export async function fetchFlightsData() {
       // 忽略并降级
     }
   } else if (EXTERNAL_API_BASE) {
-    // 1b. GitHub Pages + Cloudflare Worker 实时反代
+    // 1b. GitHub Pages + Cloudflare Worker 实时反代（并行拉取快照，最快 1 秒出图不卡顿）
     try {
-      const livePayload = await fetchLiveFlightsViaWorker(EXTERNAL_API_BASE);
+      const livePayload = await fetchLiveFlightsViaWorker(EXTERNAL_API_BASE, snapshotUrl);
       if (livePayload && livePayload.total > 0) {
         lastValidFlightsPayload = livePayload;
         return livePayload;

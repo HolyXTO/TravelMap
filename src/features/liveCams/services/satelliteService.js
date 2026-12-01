@@ -19,9 +19,83 @@ import {
 const BASE_URL = import.meta.env.BASE_URL || "/";
 const API_BASE = (import.meta.env.VITE_SATELLITE_API_BASE || import.meta.env.VITE_API_BASE || "").replace(/\/+$/, "");
 const LOCAL_CACHE_KEY = "travelmap_sat_catalog_meta_v1";
+const IDB_NAME = "travelmap_celestrak_cache";
+const IDB_STORE = "csv_cache";
+const IDB_KEY_ACTIVE = "active_gp_csv_v1";
+const CELESTRAK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 严格遵守 CelesTrak 2 小时更新周期
 const STALE_EPOCH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_FETCH_THRESHOLD_MS = 48 * 60 * 60 * 1000;
 const MANUAL_REFRESH_COOLDOWN_MS = 3 * 60 * 1000;
+
+function readIdbCsvCache() {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          const tx = db.transaction(IDB_STORE, "readonly");
+          const getReq = tx.objectStore(IDB_STORE).get(IDB_KEY_ACTIVE);
+          getReq.onsuccess = () => {
+            db.close();
+            resolve(getReq.result || null);
+          };
+          getReq.onerror = () => {
+            db.close();
+            resolve(null);
+          };
+        } catch {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function writeIdbCsvCache(record) {
+  if (typeof indexedDB === "undefined") return Promise.resolve();
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          tx.objectStore(IDB_STORE).put(record, IDB_KEY_ACTIVE);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          resolve();
+        }
+      };
+      req.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
 
 let memoryCatalog = null;
 let lastManualAttemptMs = 0;
@@ -422,23 +496,60 @@ export async function fetchSatelliteCatalog({ forceRefresh = false } = {}) {
     } catch {
       // 回退静态快照
     }
-  } else if (API_BASE) {
-    // 1b. GitHub Pages + Cloudflare Worker 实时 CelesTrak GP CSV 透传（与静态快照国家归属元信息融合）
+  } else {
+    // 1b. GitHub Pages 线上模式：CelesTrak 原生开放 CORS (*)，优先浏览器直连并严格 2 小时 IndexedDB 本地缓存
+    // （避免云服务器公共 IP 段被 CelesTrak 限速超时），再与静态快照里的国家归属元数据融合
     try {
-      const [csvRes, snapRes] = await Promise.allSettled([
-        fetch(`${API_BASE}/api/raw/celestrak?group=active`, { signal: AbortSignal.timeout(16000) }),
-        fetch(snapshotUrl, { signal: AbortSignal.timeout(12000) }),
-      ]);
-      if (csvRes.status === "fulfilled" && csvRes.value.ok) {
-        const csvText = await csvRes.value.text();
-        const fetchedAtHeader = csvRes.value.headers.get("X-Proxy-Fetched-At") || new Date().toISOString();
-        const cacheHit = (csvRes.value.headers.get("X-Proxy-Cache") || "").startsWith("HIT");
-        let snapshotRaw = null;
-        if (snapRes.status === "fulfilled" && snapRes.value.ok) {
+      const snapPromise = fetch(snapshotUrl, { signal: AbortSignal.timeout(12000) })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+
+      const idbHit = await readIdbCsvCache();
+      const idbFresh = Boolean(
+        idbHit?.csvText &&
+        idbHit.fetchedAt &&
+        Date.now() - Date.parse(idbHit.fetchedAt) < CELESTRAK_CACHE_TTL_MS,
+      );
+
+      let csvText = "";
+      let fetchedAtHeader = "";
+      let cacheHit = false;
+
+      if (idbFresh && !forceRefresh) {
+        csvText = idbHit.csvText;
+        fetchedAtHeader = idbHit.fetchedAt;
+        cacheHit = true;
+      } else {
+        // 优先浏览器直连 CelesTrak (Access-Control-Allow-Origin: *)；仅失败时尝试 Worker 备源
+        const candidates = [
+          "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=csv",
+          ...(API_BASE ? [`${API_BASE}/api/raw/celestrak?group=active`] : []),
+        ];
+        for (const candidateUrl of candidates) {
           try {
-            snapshotRaw = await snapRes.value.json();
+            const res = await fetch(candidateUrl, { signal: AbortSignal.timeout(12000) });
+            if (res.ok) {
+              const txt = await res.text();
+              if (txt.startsWith("OBJECT_NAME,")) {
+                csvText = txt;
+                fetchedAtHeader = res.headers.get("X-Proxy-Fetched-At") || new Date().toISOString();
+                cacheHit = (res.headers.get("X-Proxy-Cache") || "").startsWith("HIT");
+                await writeIdbCsvCache({ csvText, fetchedAt: fetchedAtHeader });
+                break;
+              }
+            }
           } catch {}
         }
+        // 若实时请求短暂受限但 IndexedDB 里有较新缓存，先用之
+        if (!csvText && idbHit?.csvText) {
+          csvText = idbHit.csvText;
+          fetchedAtHeader = idbHit.fetchedAt || new Date().toISOString();
+          cacheHit = true;
+        }
+      }
+
+      const snapshotRaw = await snapPromise;
+      if (csvText) {
         const merged = mergeLiveCsvWithSnapshot(csvText, snapshotRaw, fetchedAtHeader);
         if (merged) {
           const normalized = normalizeCatalogPayload(merged, {
@@ -449,6 +560,15 @@ export async function fetchSatelliteCatalog({ forceRefresh = false } = {}) {
           memoryCatalog = normalized;
           return normalized;
         }
+      }
+      if (snapshotRaw && hasCatalogPayload(snapshotRaw)) {
+        const normalized = normalizeCatalogPayload(snapshotRaw, {
+          source: "static-snapshot",
+          cacheHit: true,
+          apiReachable: false,
+        });
+        memoryCatalog = normalized;
+        return normalized;
       }
     } catch {
       // 回退静态快照

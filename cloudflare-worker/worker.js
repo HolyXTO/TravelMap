@@ -1,21 +1,23 @@
 /**
- * TravelMap Live World Cloudflare Worker Proxy
+ * TravelMap Live World Cloudflare Worker Proxy (v2)
  *
  * 免费 Cloudflare Workers 反代服务（零外部依赖，单文件可直接粘贴到 Cloudflare 在线编辑器部署，
  * 或使用同目录 wrangler.toml 执行 `npx wrangler deploy` 一键部署）。
  *
- * 架构亮点：
- * - 全程透传上游原始响应体，不在 Worker 内做大体积 JSON/CSV 解析，CPU 耗时 < 1ms（远低于免费版 10ms 上限）
- * - 同时结合 Cloudflare Edge Cache + Isolate 内存缓存与失败陈旧回退，避免触发 OpenSky / CelesTrak 限流
- *
  * 支持路由：
- *   GET /health                                        健康检查
- *   GET /api/raw/opensky                               OpenSky 全球民航实时坐标 (缓存 180s)
- *   GET /api/raw/adsbfi-mil                            adsb.fi 全球军用航空实时坐标 (缓存 60s)
+ *   GET /health                                        健康检查（同时汇报是否已配置 OpenSky OAuth2 凭据）
+ *   GET /api/raw/opensky                               OpenSky 全球民航实时坐标 (缓存 180s；支持免费 OAuth2 凭据防机房屏蔽)
+ *   GET /api/raw/adsbfi-mil                            全球军用航空实时坐标 (主源 api.adsb.lol，备源 opendata.adsb.fi，缓存 60s)
+ *   GET /api/raw/adsb-point?lat=..&lon=..&dist=250     指定空域 250 海里实时航班 (api.adsb.lol，缓存 30s)
  *   GET /api/aircraft?icao24=xxxxxx                    ADSBDB 航空器档案 (缓存 3600s)
  *   GET /api/flight-route?callsign=xxxxxx              ADSBDB 航线反查 (缓存 3600s)
  *   GET /api/cctv/texas/snapshot?district=..&id=..     德州 TxDOT 路况实时 JPEG 转码 (缓存 15s)
- *   GET /api/raw/celestrak?group=active                CelesTrak GP 轨道要素 CSV (缓存 7200s + 15m 限流退避)
+ *   GET /api/raw/celestrak?group=active                CelesTrak GP 轨道要素 CSV 备用代理 (缓存 7200s + 15m 退避)
+ *
+ * 可选环境变量（Cloudflare Worker → Settings → Variables and Secrets）：
+ *   OPENSKY_CLIENT_ID      OpenSky 免费账号 OAuth2 Client ID（配置后可穿透机房匿名限流，拉取全量 11,000+ 实时民航）
+ *   OPENSKY_CLIENT_SECRET  OpenSky 免费账号 OAuth2 Client Secret
+ *   ALLOWED_ORIGIN         默认 "*"，可按需限制为 "https://holyxto.github.io"
  */
 
 const ALLOWED_CELESTRAK_GROUPS = new Set([
@@ -33,11 +35,11 @@ const ALLOWED_CELESTRAK_GROUPS = new Set([
   "last-30-days",
 ]);
 
-const USER_AGENT = "Mozilla/5.0 TravelMap-Cloudflare-Proxy/1.0";
+const USER_AGENT = "TravelMap/1.0 (+https://github.com/HolyXTO/TravelMap)";
 
-// Isolate 级内存缓存（同时保障 *.workers.dev 免费子域名与自定义域名均具备缓存与上游异常兜底）
 const memoryCache = new Map(); // key -> { body: ArrayBuffer, contentType: string, fetchedAt: number }
 let celestrakBlockedUntil = 0;
+let openSkyTokenCache = { token: "", expiresAt: 0 };
 
 function corsHeaders(env, extra = {}) {
   const allowOrigin = (env && env.ALLOWED_ORIGIN) ? String(env.ALLOWED_ORIGIN).trim() : "*";
@@ -45,7 +47,7 @@ function corsHeaders(env, extra = {}) {
     "Access-Control-Allow-Origin": allowOrigin || "*",
     "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Accept",
-    "Access-Control-Expose-Headers": "X-Proxy-Cache, X-Proxy-Fetched-At",
+    "Access-Control-Expose-Headers": "X-Proxy-Cache, X-Proxy-Fetched-At, X-Proxy-Upstream",
     "Access-Control-Max-Age": "86400",
     ...extra,
   };
@@ -71,21 +73,69 @@ function base64ToUint8Array(base64Str) {
   return bytes;
 }
 
+async function getOpenSkyBearerToken(env) {
+  const clientId = env?.OPENSKY_CLIENT_ID ? String(env.OPENSKY_CLIENT_ID).trim() : "";
+  const clientSecret = env?.OPENSKY_CLIENT_SECRET ? String(env.OPENSKY_CLIENT_SECRET).trim() : "";
+  if (!clientId || !clientSecret) return "";
+
+  const now = Date.now();
+  if (openSkyTokenCache.token && now < openSkyTokenCache.expiresAt - 60000) {
+    return openSkyTokenCache.token;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const body = new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: clientId,
+      client_secret: clientSecret,
+    });
+    const res = await fetch(
+      "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "User-Agent": USER_AGENT,
+        },
+        body: body.toString(),
+        signal: controller.signal,
+      },
+    );
+    clearTimeout(timer);
+    if (!res.ok) return "";
+    const json = await res.json();
+    if (json?.access_token) {
+      const expiresInSec = Number(json.expires_in) || 1800;
+      openSkyTokenCache = {
+        token: json.access_token,
+        expiresAt: Date.now() + expiresInSec * 1000,
+      };
+      return json.access_token;
+    }
+  } catch {
+    clearTimeout(timer);
+  }
+  return "";
+}
+
 /**
- * 通用流式代理 + 双层缓存（Isolate 内存 + Cloudflare Edge Cache）+ 陈旧兜底
+ * 通用流式代理（支持多上游顺序容错 + Isolate 内存缓存 + Cloudflare Edge Cache + 陈旧回退）
  */
 async function proxyWithCache({
-  request,
   env,
   ctx,
   cacheKey,
-  upstreamUrl,
+  upstreamUrls,
   ttlSeconds,
-  timeoutMs = 15000,
+  timeoutMs = 10000,
   defaultContentType = "application/json; charset=utf-8",
   validateTextPrefix = "",
+  extraUpstreamHeaders = {},
   onUpstreamStatus,
 }) {
+  const urls = Array.isArray(upstreamUrls) ? upstreamUrls : [upstreamUrls];
   const now = Date.now();
   const ttlMs = ttlSeconds * 1000;
   const mem = memoryCache.get(cacheKey);
@@ -118,90 +168,100 @@ async function proxyWithCache({
         headers.set("X-Proxy-Cache", "HIT-EDGE");
         return new Response(edgeHit.body, { status: edgeHit.status, headers });
       }
-    } catch {
-      // 忽略边缘缓存不可用
-    }
+    } catch {}
   }
 
-  // 3. 回源拉取（带超时保护）
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const upstream = await fetch(upstreamUrl, {
-      method: "GET",
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "*/*",
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (onUpstreamStatus) {
-      onUpstreamStatus(upstream.status);
-    }
-
-    if (!upstream.ok) {
-      throw new Error(`Upstream HTTP ${upstream.status}`);
-    }
-
-    const buf = await upstream.arrayBuffer();
-    if (buf.byteLength < 16) {
-      throw new Error("Upstream returned empty payload");
-    }
-
-    if (validateTextPrefix) {
-      const head = new TextDecoder("utf-8").decode(buf.slice(0, Math.min(64, buf.byteLength)));
-      if (!head.startsWith(validateTextPrefix)) {
-        throw new Error("Upstream payload validation failed");
-      }
-    }
-
-    const contentType = upstream.headers.get("content-type") || defaultContentType;
-    const fetchedAt = Date.now();
-    memoryCache.set(cacheKey, { body: buf, contentType, fetchedAt });
-
-    const responseHeaders = corsHeaders(env, {
-      "Content-Type": contentType,
-      "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}`,
-      "X-Proxy-Cache": "MISS",
-      "X-Proxy-Fetched-At": new Date(fetchedAt).toISOString(),
-    });
-
-    if (edgeCache && ctx && typeof ctx.waitUntil === "function") {
-      const cacheResp = new Response(buf.slice(0), {
-        status: 200,
+  // 3. 顺序尝试候选上游源
+  let lastError = "Upstream unavailable";
+  for (const upstreamUrl of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        method: "GET",
         headers: {
-          "Content-Type": contentType,
-          "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}`,
-          "X-Proxy-Fetched-At": new Date(fetchedAt).toISOString(),
+          "User-Agent": USER_AGENT,
+          Accept: "*/*",
+          ...extraUpstreamHeaders,
         },
+        signal: controller.signal,
       });
-      ctx.waitUntil(edgeCache.put(edgeCacheReq, cacheResp).catch(() => {}));
-    }
+      clearTimeout(timer);
 
-    return new Response(buf.slice(0), { status: 200, headers: responseHeaders });
-  } catch (err) {
-    clearTimeout(timer);
-    // 上游限流或抖动时优先返回内存里的最近一次有效缓存，绝不白屏/清零
-    if (mem) {
-      return new Response(mem.body.slice(0), {
-        status: 200,
-        headers: corsHeaders(env, {
-          "Content-Type": mem.contentType,
-          "Cache-Control": "public, max-age=30",
-          "X-Proxy-Cache": "STALE-FALLBACK",
-          "X-Proxy-Fetched-At": new Date(mem.fetchedAt).toISOString(),
-        }),
+      if (onUpstreamStatus) {
+        onUpstreamStatus(upstream.status);
+      }
+      if (!upstream.ok) {
+        lastError = `Upstream HTTP ${upstream.status}`;
+        continue;
+      }
+
+      const buf = await upstream.arrayBuffer();
+      if (buf.byteLength < 16) {
+        lastError = "Upstream returned empty payload";
+        continue;
+      }
+
+      if (validateTextPrefix) {
+        const head = new TextDecoder("utf-8").decode(buf.slice(0, Math.min(64, buf.byteLength)));
+        if (!head.startsWith(validateTextPrefix)) {
+          lastError = "Upstream payload validation failed";
+          continue;
+        }
+      }
+
+      const contentType = upstream.headers.get("content-type") || defaultContentType;
+      const fetchedAt = Date.now();
+      memoryCache.set(cacheKey, { body: buf, contentType, fetchedAt });
+
+      const upstreamHost = new URL(upstreamUrl).hostname;
+      const responseHeaders = corsHeaders(env, {
+        "Content-Type": contentType,
+        "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}`,
+        "X-Proxy-Cache": "MISS",
+        "X-Proxy-Fetched-At": new Date(fetchedAt).toISOString(),
+        "X-Proxy-Upstream": upstreamHost,
       });
+
+      if (edgeCache && ctx && typeof ctx.waitUntil === "function") {
+        const cacheResp = new Response(buf.slice(0), {
+          status: 200,
+          headers: {
+            "Content-Type": contentType,
+            "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}`,
+            "X-Proxy-Fetched-At": new Date(fetchedAt).toISOString(),
+            "X-Proxy-Upstream": upstreamHost,
+          },
+        });
+        ctx.waitUntil(edgeCache.put(edgeCacheReq, cacheResp).catch(() => {}));
+      }
+
+      return new Response(buf.slice(0), { status: 200, headers: responseHeaders });
+    } catch (err) {
+      clearTimeout(timer);
+      lastError = String(err?.message || err);
     }
-    return jsonResponse(
-      env,
-      { error: "Upstream unavailable", detail: String(err?.message || err) },
-      502,
-      { "Cache-Control": "no-store" },
-    );
   }
+
+  // 4. 全部上游失败时回退至 Isolate 陈旧缓存
+  if (mem) {
+    return new Response(mem.body.slice(0), {
+      status: 200,
+      headers: corsHeaders(env, {
+        "Content-Type": mem.contentType,
+        "Cache-Control": "public, max-age=30",
+        "X-Proxy-Cache": "STALE-FALLBACK",
+        "X-Proxy-Fetched-At": new Date(mem.fetchedAt).toISOString(),
+      }),
+    });
+  }
+
+  return jsonResponse(
+    env,
+    { error: "Upstream unavailable", detail: lastError },
+    502,
+    { "Cache-Control": "no-store" },
+  );
 }
 
 async function handleTexasCctv(url, env) {
@@ -238,7 +298,7 @@ async function handleTexasCctv(url, env) {
       });
     }
     return new Response("Not Found", { status: 404, headers: corsHeaders(env) });
-  } catch (err) {
+  } catch {
     clearTimeout(timer);
     return new Response("Proxy Error", { status: 502, headers: corsHeaders(env) });
   }
@@ -256,15 +316,17 @@ export default {
     const url = new URL(request.url);
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
-    // 0. 健康检查与端点一览
     if (pathname === "/" || pathname === "/health") {
       return jsonResponse(env, {
         ok: true,
+        version: "2.0",
         service: "travelmap-live-proxy",
+        openSkyOAuthConfigured: Boolean(env?.OPENSKY_CLIENT_ID && env?.OPENSKY_CLIENT_SECRET),
         timestamp: new Date().toISOString(),
         routes: [
           "/api/raw/opensky",
           "/api/raw/adsbfi-mil",
+          "/api/raw/adsb-point?lat=51.5&lon=-0.1&dist=250",
           "/api/aircraft?icao24=...",
           "/api/flight-route?callsign=...",
           "/api/cctv/texas/snapshot?district=...&id=...",
@@ -273,74 +335,97 @@ export default {
       });
     }
 
-    // 1. OpenSky 全球民航实时数据（180秒缓存，防 429）
+    // 1. OpenSky 全球民航（若配置免费 OAuth2 凭据自动附带 Bearer Token，否则快速 8s 超时由前端平滑降级）
     if (pathname === "/api/raw/opensky") {
+      const bearer = await getOpenSkyBearerToken(env);
+      const extraHeaders = bearer ? { Authorization: `Bearer ${bearer}` } : {};
       return proxyWithCache({
-        request,
         env,
         ctx,
         cacheKey: "raw:opensky:all",
-        upstreamUrl: "https://opensky-network.org/api/states/all?extended=1",
+        upstreamUrls: ["https://opensky-network.org/api/states/all?extended=1"],
         ttlSeconds: 180,
-        timeoutMs: 16000,
+        timeoutMs: bearer ? 14000 : 8000,
         defaultContentType: "application/json; charset=utf-8",
+        extraUpstreamHeaders: extraHeaders,
       });
     }
 
-    // 2. adsb.fi 全球军用航空实时数据（60秒缓存）
+    // 2. 全球军用航空（主源 api.adsb.lol 非 Cloudflare WAF，备源 opendata.adsb.fi）
     if (pathname === "/api/raw/adsbfi-mil") {
       return proxyWithCache({
-        request,
         env,
         ctx,
-        cacheKey: "raw:adsbfi:mil",
-        upstreamUrl: "https://opendata.adsb.fi/api/v2/mil",
+        cacheKey: "raw:adsb:mil",
+        upstreamUrls: [
+          "https://api.adsb.lol/v2/mil",
+          "https://opendata.adsb.fi/api/v2/mil",
+        ],
         ttlSeconds: 60,
-        timeoutMs: 12000,
+        timeoutMs: 9000,
         defaultContentType: "application/json; charset=utf-8",
       });
     }
 
-    // 3. ADSBDB 单架航空器档案（1小时缓存）
+    // 3. 指定空域 250 海里实时航班 (api.adsb.lol)
+    if (pathname === "/api/raw/adsb-point") {
+      const lat = Number(url.searchParams.get("lat"));
+      const lon = Number(url.searchParams.get("lon"));
+      const dist = Math.max(10, Math.min(250, Number(url.searchParams.get("dist")) || 250));
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+        return jsonResponse(env, { error: "Invalid lat/lon" }, 400);
+      }
+      const rLat = Math.round(lat * 10) / 10;
+      const rLon = Math.round(lon * 10) / 10;
+      return proxyWithCache({
+        env,
+        ctx,
+        cacheKey: `raw:adsb:pt:${rLat}:${rLon}:${dist}`,
+        upstreamUrls: [`https://api.adsb.lol/v2/point/${rLat}/${rLon}/${dist}`],
+        ttlSeconds: 30,
+        timeoutMs: 8000,
+        defaultContentType: "application/json; charset=utf-8",
+      });
+    }
+
+    // 4. ADSBDB 单架航空器档案
     if (pathname === "/api/aircraft") {
       const icao = (url.searchParams.get("icao24") || "").trim().toLowerCase();
       if (!icao || !/^[0-9a-f]{4,8}$/.test(icao)) {
         return jsonResponse(env, { error: "Invalid icao24" }, 400);
       }
       return proxyWithCache({
-        request,
         env,
         ctx,
         cacheKey: `adsbdb:aircraft:${icao}`,
-        upstreamUrl: `https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(icao)}`,
+        upstreamUrls: [`https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(icao)}`],
         ttlSeconds: 3600,
         timeoutMs: 5000,
       });
     }
 
-    // 4. ADSBDB 呼号起降航线（1小时缓存）
+    // 5. ADSBDB 呼号起降航线
     if (pathname === "/api/flight-route") {
       const cs = (url.searchParams.get("callsign") || "").trim().toUpperCase();
       if (!cs || !/^[A-Z0-9]{2,10}$/.test(cs)) {
         return jsonResponse(env, { error: "Invalid callsign" }, 400);
       }
       return proxyWithCache({
-        request,
         env,
         ctx,
         cacheKey: `adsbdb:route:${cs}`,
-        upstreamUrl: `https://api.adsbdb.com/v0/callsign/${encodeURIComponent(cs)}`,
+        upstreamUrls: [`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(cs)}`],
         ttlSeconds: 3600,
         timeoutMs: 5000,
       });
     }
 
-    // 5. 德州 TxDOT CCTV base64 -> JPEG 转码代理
+    // 6. 德州 TxDOT CCTV base64 -> JPEG 转码代理
     if (pathname === "/api/cctv/texas/snapshot") {
       return handleTexasCctv(url, env);
     }
 
-    // 6. CelesTrak GP 轨道要素 CSV（严格 2 小时缓存 + 403/429 退避 15 分钟）
+    // 7. CelesTrak GP CSV 备用代理（前端优先浏览器直连以绕过机房限速）
     if (pathname === "/api/raw/celestrak") {
       const group = (url.searchParams.get("group") || "active").trim();
       if (!ALLOWED_CELESTRAK_GROUPS.has(group)) {
@@ -363,13 +448,12 @@ export default {
         return jsonResponse(env, { error: "CelesTrak temporarily backed off" }, 503);
       }
       return proxyWithCache({
-        request,
         env,
         ctx,
         cacheKey,
-        upstreamUrl: `https://celestrak.org/NORAD/elements/gp.php?GROUP=${encodeURIComponent(group)}&FORMAT=csv`,
+        upstreamUrls: [`https://celestrak.org/NORAD/elements/gp.php?GROUP=${encodeURIComponent(group)}&FORMAT=csv`],
         ttlSeconds: 7200,
-        timeoutMs: 18000,
+        timeoutMs: 12000,
         defaultContentType: "text/csv; charset=utf-8",
         validateTextPrefix: "OBJECT_NAME,",
         onUpstreamStatus: (status) => {
