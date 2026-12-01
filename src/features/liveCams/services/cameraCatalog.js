@@ -7,8 +7,8 @@
  * 涵盖欧洲、亚洲、北美洲、南美洲、非洲、大洋洲。
  * 重点支持真实 24/7 连续视频流（HLS / MP4 / Iframe 60FPS 直播），
  * 并提供大洲分类、实时视频快速筛选、关键字检索与 GeoJSON 格式转换。
+ * 数据通过 public/data/camerasData.json 异步按需拉取，避免将 16MB 静态 JSON 打入首屏主包。
  */
-import rawCamerasData from "./camerasData.json";
 
 export const CAMERA_CONTINENTS = [
   // 第一行：4 个 2 字符大洲/分类（占满第一行，每格 3/12 宽度）
@@ -69,11 +69,28 @@ const OFFICIAL_PORTALS = {
   "Vegagerðin": "https://www.vegagerdin.is"
 };
 
+const EXTERNAL_API_BASE = (import.meta.env.VITE_API_BASE || "").replace(/\/+$/, "");
+
+function isLocalDevHost() {
+  if (typeof window === "undefined") return false;
+  const host = window.location.hostname || "";
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+function resolveProxyUrl(url) {
+  if (!url || typeof url !== "string") return url;
+  if (url.startsWith("/api/") && EXTERNAL_API_BASE && !isLocalDevHost()) {
+    return `${EXTERNAL_API_BASE}${url}`;
+  }
+  return url;
+}
+
 /**
  * 标准化单个探头对象
  */
 function normalizeCamera(item) {
-  let streamUrl = item.stream_url;
+  const feedUrl = resolveProxyUrl(item.feed_url);
+  let streamUrl = resolveProxyUrl(item.stream_url);
   let streamType = item.stream_type;
   let hasLiveVideo = Boolean(item.has_live_video);
 
@@ -82,10 +99,10 @@ function normalizeCamera(item) {
   const isTfL =
     item.source === "TfL" ||
     item.id?.startsWith("tfl-") ||
-    item.feed_url?.includes("jamcams.tfl.gov.uk");
-  if (isTfL && item.feed_url) {
+    feedUrl?.includes("jamcams.tfl.gov.uk");
+  if (isTfL && feedUrl) {
     if (!streamUrl) {
-      streamUrl = item.feed_url.replace(/\.jpg$/i, ".mp4");
+      streamUrl = feedUrl.replace(/\.jpg$/i, ".mp4");
       streamType = "mp4";
       hasLiveVideo = true;
     }
@@ -96,21 +113,21 @@ function normalizeCamera(item) {
     (item.country === "中国台湾" || item.country === "台湾") &&
     (
       streamType === "mjpeg" ||
-      (item.feed_url && (
-        item.feed_url.includes("taichung.gov.tw") ||
-        item.feed_url.includes("trafficvideo.ttcpb.gov.tw") ||
-        item.feed_url.includes("gov.taipei") ||
-        item.feed_url.includes("cctv.klcg.gov.tw") ||
-        item.feed_url.includes("/abs2mjpg/")
+      (feedUrl && (
+        feedUrl.includes("taichung.gov.tw") ||
+        feedUrl.includes("trafficvideo.ttcpb.gov.tw") ||
+        feedUrl.includes("gov.taipei") ||
+        feedUrl.includes("cctv.klcg.gov.tw") ||
+        feedUrl.includes("/abs2mjpg/")
       )) ||
-      (item.source === "OpenCCTV / taiwan-freeway" && !item.feed_url?.includes("/snapshot"))
+      (item.source === "OpenCCTV / taiwan-freeway" && !feedUrl?.includes("/snapshot"))
     );
 
   if (isTaiwanMjpeg) {
     streamType = "mjpeg";
     hasLiveVideo = true;
-    if (!streamUrl && item.feed_url) {
-      streamUrl = item.feed_url;
+    if (!streamUrl && feedUrl) {
+      streamUrl = feedUrl;
     }
   }
 
@@ -131,9 +148,9 @@ function normalizeCamera(item) {
       : "jpg");
 
   // 生成代表性的海报图/快照
-  let posterUrl = item.feed_url;
-  if (!posterUrl && item.stream_url && (item.stream_url.endsWith(".jpg") || item.stream_url.endsWith(".png"))) {
-    posterUrl = item.stream_url;
+  let posterUrl = feedUrl;
+  if (!posterUrl && streamUrl && (streamUrl.endsWith(".jpg") || streamUrl.endsWith(".png"))) {
+    posterUrl = streamUrl;
   }
   if (!posterUrl) {
     posterUrl = "https://images.unsplash.com/photo-1519501025264-65ba15a82390?w=600&auto=format&fit=crop";
@@ -154,15 +171,15 @@ function normalizeCamera(item) {
     sourceUrl:
       item.external_url ||
       OFFICIAL_PORTALS[item.source] ||
-      (item.feed_url?.startsWith("http") ? item.feed_url : null) ||
-      (item.stream_url?.startsWith("http") ? item.stream_url : null) ||
+      (feedUrl?.startsWith("http") ? feedUrl : null) ||
+      (streamUrl?.startsWith("http") ? streamUrl : null) ||
       "https://osirisai.live",
     hasLiveVideo: isVideo,
     media: {
       type: finalStreamType,
-      url: streamUrl || item.feed_url || "",
+      url: streamUrl || feedUrl || "",
       streamUrl: streamUrl || "",
-      feedUrl: item.feed_url || "",
+      feedUrl: feedUrl || "",
       embedUrl: streamUrl || "",
       posterUrl,
       refreshInterval: 4000,
@@ -174,12 +191,8 @@ function normalizeCamera(item) {
   };
 }
 
-// 缓存全局探头列表（按照视频流优先、亚洲欧洲优先排序）
-export let ALL_CAMERAS = rawCamerasData.map(normalizeCamera).sort((a, b) => {
-  const aLive = a.hasLiveVideo ? 1 : 0;
-  const bLive = b.hasLiveVideo ? 1 : 0;
-  return bLive - aLive;
-});
+// 缓存全局探头列表（首屏为空，进入 Live World 后异步拉取 public/data/camerasData.json 并去重排序）
+export let ALL_CAMERAS = [];
 export const RAW_CAMERAS = ALL_CAMERAS;
 
 let isFullDatasetLoaded = false;
@@ -187,7 +200,7 @@ let loadPromise = null;
 
 /**
  * 异步载入 OSIRIS 45,000+ 全球全量摄像头数据集 (通过 public/data/camerasData.json)
- * 具备即时单例保障与秒级网络拉取
+ * 具备即时单例保障、坐标校验与按 ID 去重
  */
 export async function loadFullCamerasData() {
   if (isFullDatasetLoaded) {
@@ -203,16 +216,28 @@ export async function loadFullCamerasData() {
       const res = await fetch(`${baseUrl}/data/camerasData.json`);
       if (res.ok) {
         const fullData = await res.json();
-        ALL_CAMERAS = fullData.map(normalizeCamera).sort((a, b) => {
-          const aLive = a.hasLiveVideo ? 1 : 0;
-          const bLive = b.hasLiveVideo ? 1 : 0;
-          return bLive - aLive;
-        });
+        const seenIds = new Set();
+        const deduped = [];
+        for (const item of Array.isArray(fullData) ? fullData : []) {
+          if (!item || item.id == null) continue;
+          const idKey = String(item.id);
+          if (seenIds.has(idKey)) continue;
+          const normalized = normalizeCamera(item);
+          if (!Number.isFinite(normalized.lat) || !Number.isFinite(normalized.lng)) continue;
+          seenIds.add(idKey);
+          deduped.push(normalized);
+        }
+        deduped.sort((a, b) => (b.hasLiveVideo ? 1 : 0) - (a.hasLiveVideo ? 1 : 0));
+        ALL_CAMERAS = deduped;
         isFullDatasetLoaded = true;
         return ALL_CAMERAS;
       }
     } catch (e) {
       console.warn("[cameraCatalog] Load full cameras dataset fallback:", e);
+    } finally {
+      if (!isFullDatasetLoaded) {
+        loadPromise = null;
+      }
     }
     return ALL_CAMERAS;
   })();

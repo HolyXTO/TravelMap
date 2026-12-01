@@ -485,7 +485,8 @@ export function createSatelliteLayer(id = SATELLITE_LAYER_ID) {
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.disable(gl.BLEND);
-      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
 
       gl.useProgram(pickProgram);
       setProjectionUniforms(pickProgram, lastProjection);
@@ -500,6 +501,27 @@ export function createSatelliteLayer(id = SATELLITE_LAYER_ID) {
       const bw = Math.min(w - x0, R * 2 + 1);
       const bh = Math.min(h - y0, R * 2 + 1);
 
+      // 3D 球体模式下屏蔽位于地球实心背面遮挡区内的不可见卫星，防止悬停陆地误拾取背球卫星
+      const isGlobeMode = exaggeration > 0 && map?.getProjection?.()?.type === "globe";
+      const center = isGlobeMode ? map.getCenter() : null;
+      const cLatRad = center ? (center.lat * Math.PI) / 180 : 0;
+      const cLngRad = center ? (center.lng * Math.PI) / 180 : 0;
+      const isOccludedByGlobe = (idx) => {
+        if (!isGlobeMode || !center) return false;
+        const p = points[idx];
+        if (!p) return true;
+        const sLatRad = (p.lat * Math.PI) / 180;
+        const sLngRad = (p.lng * Math.PI) / 180;
+        const cosPsi =
+          Math.sin(cLatRad) * Math.sin(sLatRad) +
+          Math.cos(cLatRad) * Math.cos(sLatRad) * Math.cos(sLngRad - cLngRad);
+        if (cosPsi >= 0) return false;
+        const sinPsi = Math.sqrt(Math.max(0, 1 - cosPsi * cosPsi));
+        const earthR = 6371;
+        const hKm = displayElevation(p.altKm, exaggeration) / 1000;
+        return (earthR + hKm) * sinPsi < earthR * 0.985;
+      };
+
       let best = null;
       if (bw > 0 && bh > 0) {
         const buf = new Uint8Array(bw * bh * 4);
@@ -510,12 +532,14 @@ export function createSatelliteLayer(id = SATELLITE_LAYER_ID) {
             const o = (iy * bw + ix) * 4;
             const instId = buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16);
             if (instId === 0) continue;
+            const candIdx = instId - 1;
+            if (candIdx < 0 || candIdx >= count || isOccludedByGlobe(candIdx)) continue;
             const dx = x0 + ix - px;
             const dy = y0 + iy - py;
             const d = dx * dx + dy * dy;
             if (d < bestDist) {
               bestDist = d;
-              best = instId - 1;
+              best = candIdx;
             }
           }
         }
@@ -577,22 +601,24 @@ export function createSatelliteLayer(id = SATELLITE_LAYER_ID) {
       lastProjection = proj ?? lastProjection;
       if (!proj) return;
 
-      // 1. 先画选中卫星发光宽带轨道线（屏幕空间 TRIANGLE_STRIP 发光核心 + 柔光外晕）
-      if (orbitDirty && orbitProgram) {
+      // 1. 先画选中卫星发光宽带轨道线（清除旧 VBO 即使取消选中导致 hasOrbit=false 也不泄漏）
+      if (orbitDirty) {
         clearOrbitBuffers();
-        const buildBuffers = (segs) =>
-          (segs || [])
-            .filter((seg) => seg && seg.length > 1)
-            .map((seg) => {
-              const data = packOrbitSegment(seg, exaggeration);
-              const buf = gl.createBuffer();
-              gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-              gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-              return { buf, count: seg.length * 2 };
-            });
+        if (orbitProgram && hasOrbit) {
+          const buildBuffers = (segs) =>
+            (segs || [])
+              .filter((seg) => seg && seg.length > 1)
+              .map((seg) => {
+                const data = packOrbitSegment(seg, exaggeration);
+                const buf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+                gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+                return { buf, count: seg.length * 2 };
+              });
 
-        pastOrbitBuffers = buildBuffers(orbitData?.pastSegments);
-        futureOrbitBuffers = buildBuffers(orbitData?.futureSegments);
+          pastOrbitBuffers = buildBuffers(orbitData?.pastSegments);
+          futureOrbitBuffers = buildBuffers(orbitData?.futureSegments);
+        }
         orbitDirty = false;
       }
 

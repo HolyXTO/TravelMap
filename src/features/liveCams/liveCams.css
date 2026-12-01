@@ -25,6 +25,9 @@
   --livecam-panel-gradient: linear-gradient(160deg, rgba(14, 20, 38, 0.94) 0%, rgba(9, 13, 26, 0.90) 50%, rgba(4, 6, 16, 0.86) 100%);
   --livecam-panel-border: rgba(212, 175, 55, 0.22);
   --livecam-panel-border-cyan: rgba(0, 229, 255, 0.28);
+  --livecam-border: rgba(148, 163, 184, 0.22);
+  --livecam-border-strong: rgba(148, 163, 184, 0.55);
+  --livecam-surface-subtle: rgba(255, 255, 255, 0.05);
   --livecam-cyan: #00e5ff;
   --livecam-green: #00e676;
   --livecam-gold: #d4af37;
@@ -55,6 +58,7 @@
   inset: 0 !important;
   width: 100vw !important;
   height: 100vh !important;
+  height: 100dvh !important;
   border-radius: 0 !important;
   z-index: 999999 !important;
 }
@@ -114,11 +118,12 @@
   background: var(--livecam-green);
   box-shadow: 0 0 10px var(--livecam-green);
   animation: livecam-pulse 2s infinite ease-in-out;
+  will-change: transform, opacity;
 }
 
 @keyframes livecam-pulse {
   0% { transform: scale(0.9); opacity: 0.8; }
-  50% { transform: scale(1.3); opacity: 1; box-shadow: 0 0 16px var(--livecam-green); }
+  50% { transform: scale(1.3); opacity: 1; }
   100% { transform: scale(0.9); opacity: 0.8; }
 }
 
@@ -2368,13 +2373,21 @@
   --livecam-panel-gradient: linear-gradient(160deg, rgba(255, 255, 255, 0.96) 0%, rgba(246, 249, 253, 0.92) 50%, rgba(238, 243, 249, 0.88) 100%);
   --livecam-panel-border: rgba(0, 0, 0, 0.08);
   --livecam-panel-border-cyan: rgba(2, 132, 199, 0.35);
+  --livecam-border: rgba(15, 23, 42, 0.14);
+  --livecam-border-strong: rgba(15, 23, 42, 0.38);
+  --livecam-surface-subtle: rgba(15, 23, 42, 0.04);
   --livecam-card-bg: rgba(241, 245, 249, 0.9);
   --livecam-card-gradient: linear-gradient(145deg, rgba(245, 248, 252, 0.95) 0%, rgba(238, 243, 249, 0.90) 100%);
   --livecam-card-hover: rgba(226, 232, 240, 0.96);
   --livecam-text: #0f172a;
-  --livecam-text-muted: #64748b;
+  --livecam-text-muted: #475569;
   --livecam-cyan: #0284c7;
   --livecam-green: #059669;
+  --flight-cat-all: #1e293b;
+  --flight-cat-commercial: #0369a1;
+  --flight-cat-private: #047857;
+  --flight-cat-jet: #6d28d9;
+  --flight-cat-military: #b45309;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.08);
 }
 
@@ -3077,9 +3090,17 @@
 }
 
 /* =========================================================================
-   平滑颜色转换与渐变缓动过渡 (Smooth Transitions for Zoom Breathing)
+   平滑颜色转换与渐变缓动过渡 (保留 transform 以便侧栏平滑折叠展开)
    ========================================================================= */
-.livecam-sidebar,
+.livecam-sidebar {
+  transition: transform 0.32s cubic-bezier(0.16, 1, 0.3, 1),
+              opacity 0.28s ease,
+              background 0.45s cubic-bezier(0.16, 1, 0.3, 1),
+              color 0.35s ease,
+              border-color 0.35s ease,
+              box-shadow 0.45s ease;
+}
+
 .livecam-viewer-drawer,
 .livecam-card-item,
 .livecam-flight-route-card,
@@ -3094,7 +3115,7 @@
   transition: background 0.45s cubic-bezier(0.16, 1, 0.3, 1),
               color 0.35s ease,
               border-color 0.35s ease,
-              box-shadow 0.45s ease !important;
+              box-shadow 0.45s ease;
 }
 
 /* =========================================================================
@@ -3522,13 +3543,70 @@
 /* 极窄屏 (< 1360px) 保持左右两框高度不动，仅收窄中间功能栏允许内部轻度滚动 */
 @media (max-width: 1360px) {
   .livecam-shell.is-fullscreen .liveworld-fullscreen-toolbar {
-    max-width: calc(100vw - 680px);
+    max-width: min(calc(100vw - 680px), 680px);
     overflow-x: auto;
     scrollbar-width: none;
   }
 
   .livecam-shell.is-fullscreen .liveworld-fullscreen-toolbar::-webkit-scrollbar {
     display: none;
+  }
+}
+
+/* 平板与移动端 (<= 900px) 防止全屏工具栏宽度归零并确保侧栏与详情抽屉不互遮 */
+@media (max-width: 900px) {
+  .livecam-shell.is-fullscreen .liveworld-fullscreen-toolbar {
+    top: 10px;
+    left: 12px;
+    right: 12px;
+    transform: none;
+    max-width: calc(100vw - 24px);
+    width: auto;
+    overflow-x: auto;
+  }
+
+  .livecam-shell.is-fullscreen .livecam-sidebar {
+    top: 66px;
+    left: 10px;
+    bottom: 42px;
+    width: min(300px, calc(100vw - 20px));
+  }
+
+  .livecam-shell.is-fullscreen .livecam-viewer-drawer {
+    top: auto;
+    left: 10px;
+    right: 10px;
+    bottom: 42px;
+    width: auto;
+    max-height: 55dvh;
+  }
+}
+
+@media (max-width: 640px) {
+  .live-cams-section {
+    padding: 0 10px;
+    margin: 28px auto;
+  }
+
+  .livecam-shell {
+    height: 560px;
+    min-height: 480px;
+    border-radius: 16px;
+  }
+
+  .livecam-sidebar {
+    width: calc(100% - 20px);
+    max-width: 310px;
+    top: 12px;
+    left: 10px;
+    bottom: 42px;
+  }
+
+  .livecam-viewer-drawer {
+    left: 10px;
+    right: 10px;
+    bottom: 42px;
+    max-height: 330px;
   }
 }
 
@@ -4008,6 +4086,7 @@
   border-radius: 1px;
   background: #00e676;
   animation: livecam-sig-bounce 1.2s ease-in-out infinite alternate;
+  will-change: transform, opacity;
 }
 
 .livecam-signal-bars i:nth-child(1) {

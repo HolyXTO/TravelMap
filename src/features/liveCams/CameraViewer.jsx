@@ -43,12 +43,16 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
   const [activeMjpegSlot, setActiveMjpegSlot] = useState(0);
   const [fallbackToImage, setFallbackToImage] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
   const [liveTime, setLiveTime] = useState("");
   const [isMediaLoading, setIsMediaLoading] = useState(true);
   const [mediaError, setMediaError] = useState(false);
   const [isPipActive, setIsPipActive] = useState(false);
 
   const videoRef = useRef(null);
+  const mediaContainerRef = useRef(null);
+  const isInViewRef = useRef(true);
+  const pausedByOffscreenRef = useRef(false);
   const hlsRef = useRef(null);
   const pendingUpdateUrlRef = useRef(null);
   const mjpegImgRefs = useRef([null, null]);
@@ -57,11 +61,45 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
   const mjpegFailsRef = useRef(0);
   const mjpegClearTimerRef = useRef(null);
 
+  // 0. 视口离屏休眠：当实时监控卡片完全滚出视口时自动暂停后台视频解码与定时轮询，滚回视口自动恢复
+  useEffect(() => {
+    const node = mediaContainerRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return undefined;
+    const syncVideoPlayback = (visible) => {
+      isInViewRef.current = visible;
+      const vEl = videoRef.current;
+      if (!vEl) return;
+      const inPip = typeof document !== "undefined" && document.pictureInPictureElement === vEl;
+      if (!visible) {
+        if (!vEl.paused && !inPip) {
+          pausedByOffscreenRef.current = true;
+          try { vEl.pause(); } catch {}
+        }
+      } else if (pausedByOffscreenRef.current) {
+        pausedByOffscreenRef.current = false;
+        vEl.play().catch(() => {});
+      }
+    };
+    const initRect = node.getBoundingClientRect();
+    syncVideoPlayback(initRect.bottom >= -240 && initRect.top <= window.innerHeight + 240);
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const latest = entries[entries.length - 1];
+        syncVideoPlayback(Boolean(latest?.isIntersecting));
+      },
+      { root: null, rootMargin: "240px", threshold: 0 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [camera?.id]);
+
   // 1. 本地时钟与当地时区时间戳实时更新 (根据探头所在国家及经纬度呈现当地真实时间)
   useEffect(() => {
     if (!camera) return;
     const tz = getCameraTimezone(camera);
     const updateTime = () => {
+      if (!isInViewRef.current) return;
       setLiveTime(formatCameraLocalTime(new Date(), tz));
     };
     updateTime();
@@ -115,38 +153,57 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
 
     let mp4Timer = null;
     let stallWatchdog = null;
+    let hlsRetryTimer = null;
+    let activePreloadVideo = null;
+    const videoCleanupHandlers = [];
+    const bindVideoListener = (el, evt, fn) => {
+      if (!el) return;
+      el.addEventListener(evt, fn);
+      videoCleanupHandlers.push(() => el.removeEventListener(evt, fn));
+    };
 
     // 2.0 播放器假死保护 (Watchdog)：若 HLS 或 MP4 视频等待 22 秒仍处于 0:00 且未收到数据，先尝试自动恢复，若仍无数据再降级
-    stallWatchdog = setTimeout(() => {
-      const v = videoRef.current;
-      if (v && v.currentTime === 0 && (v.paused || v.readyState < 2)) {
-        console.warn("[CameraViewer] Stream buffering past 22s, attempting auto-recovery...");
-        if (hlsRef.current) {
-          try {
-            hlsRef.current.recoverMediaError();
-            hlsRef.current.startLoad();
-          } catch (e) {}
-        }
-        // 给予额外 8 秒进行缓冲恢复
-        stallWatchdog = setTimeout(() => {
-          const v2 = videoRef.current;
-          if (v2 && v2.currentTime === 0 && (v2.paused || v2.readyState < 2)) {
-            console.warn("[CameraViewer] Stream stalled after recovery timeout");
-            const hasRealFeed = media.feedUrl && !media.feedUrl.includes("unsplash.com");
-            if (hasRealFeed) {
-              setCurrentImgUrl(media.feedUrl);
-              setIsMediaLoading(false);
-            } else {
-              setIsMediaLoading(false);
-              setMediaError(true);
-            }
+    if (mediaType === "hls" || mediaType === "mp4") {
+      stallWatchdog = setTimeout(() => {
+        const v = videoRef.current;
+        if (v && v.currentTime === 0 && (v.paused || v.readyState < 2)) {
+          console.warn("[CameraViewer] Stream buffering past 22s, attempting auto-recovery...");
+          if (hlsRef.current) {
+            try {
+              hlsRef.current.recoverMediaError();
+              hlsRef.current.startLoad();
+            } catch (e) {}
           }
-        }, 8000);
-      }
-    }, 22000);
+          // 给予额外 8 秒进行缓冲恢复
+          stallWatchdog = setTimeout(() => {
+            const v2 = videoRef.current;
+            if (v2 && v2.currentTime === 0 && (v2.paused || v2.readyState < 2)) {
+              console.warn("[CameraViewer] Stream stalled after recovery timeout");
+              onStreamError?.(camera);
+              if (hlsRef.current) {
+                try { hlsRef.current.destroy(); } catch (e) {}
+                hlsRef.current = null;
+              }
+              const hasRealFeed = media.feedUrl && !media.feedUrl.includes("unsplash.com");
+              if (hasRealFeed) {
+                setCurrentImgUrl(media.feedUrl);
+                setFallbackToImage(true);
+                setIsMediaLoading(false);
+              } else {
+                setIsMediaLoading(false);
+                setMediaError(true);
+              }
+            }
+          }, 8000);
+        }
+      }, 22000);
+    }
 
     const handleClearWatchdog = () => {
-      if (stallWatchdog) clearTimeout(stallWatchdog);
+      if (stallWatchdog) {
+        clearTimeout(stallWatchdog);
+        stallWatchdog = null;
+      }
     };
     const handleEnterPip = () => setIsPipActive(true);
     const handleLeavePip = () => {
@@ -154,11 +211,28 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
       if (videoEl) videoEl.disablePictureInPicture = true;
     };
     if (videoEl) {
-      videoEl.addEventListener("playing", handleClearWatchdog);
-      videoEl.addEventListener("timeupdate", handleClearWatchdog);
-      videoEl.addEventListener("enterpictureinpicture", handleEnterPip);
-      videoEl.addEventListener("leavepictureinpicture", handleLeavePip);
+      bindVideoListener(videoEl, "playing", handleClearWatchdog);
+      bindVideoListener(videoEl, "timeupdate", handleClearWatchdog);
+      bindVideoListener(videoEl, "enterpictureinpicture", handleEnterPip);
+      bindVideoListener(videoEl, "leavepictureinpicture", handleLeavePip);
     }
+
+    const runCommonCleanup = () => {
+      if (stallWatchdog) clearTimeout(stallWatchdog);
+      if (hlsRetryTimer) clearTimeout(hlsRetryTimer);
+      if (mp4Timer) clearInterval(mp4Timer);
+      if (activePreloadVideo) {
+        try {
+          activePreloadVideo.oncanplay = null;
+          activePreloadVideo.onerror = null;
+          activePreloadVideo.removeAttribute("src");
+          activePreloadVideo.load();
+        } catch (e) {}
+        activePreloadVideo = null;
+      }
+      videoCleanupHandlers.forEach((fn) => fn());
+      cleanupVideo();
+    };
 
     // 2.1 HLS 实时视频流
     if (mediaType === "hls" && videoSourceUrl) {
@@ -193,7 +267,12 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
           if (videoRef.current) {
             videoRef.current.muted = true;
             videoRef.current.defaultMuted = true;
-            videoRef.current.play().catch(() => {});
+            if (isInViewRef.current) {
+              videoRef.current.play().catch(() => {});
+            } else {
+              pausedByOffscreenRef.current = true;
+              try { videoRef.current.pause(); } catch {}
+            }
           }
         });
 
@@ -204,6 +283,7 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
         });
 
         let fatalRetryCount = 0;
+        let mediaRetryCount = 0;
         const handleFatalFallback = () => {
           onStreamError?.(camera);
           const hasRealFeed = media.feedUrl && !media.feedUrl.includes("unsplash.com");
@@ -229,7 +309,7 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
                 console.warn("[CameraViewer HLS Network Error] Attempting recovery...", data);
                 if (fatalRetryCount < 3) {
                   fatalRetryCount++;
-                  setTimeout(() => {
+                  hlsRetryTimer = setTimeout(() => {
                     if (hlsRef.current) hlsRef.current.startLoad();
                   }, 1200);
                 } else {
@@ -238,7 +318,12 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
                 break;
               case Hls.ErrorTypes.MEDIA_ERROR:
                 console.warn("[CameraViewer HLS Media Error] Attempting recovery...", data);
-                hls.recoverMediaError();
+                if (mediaRetryCount < 3) {
+                  mediaRetryCount++;
+                  hls.recoverMediaError();
+                } else {
+                  handleFatalFallback();
+                }
                 break;
               default:
                 console.warn("[CameraViewer HLS Fatal Error]", data);
@@ -249,13 +334,14 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
         });
       } else if (videoRef.current?.canPlayType("application/vnd.apple.mpegurl")) {
         // Safari 原生 HLS 解码
-        videoRef.current.muted = true;
-        videoRef.current.src = videoSourceUrl;
-        videoRef.current.addEventListener("loadedmetadata", () => {
+        const vEl = videoRef.current;
+        vEl.muted = true;
+        vEl.src = videoSourceUrl;
+        bindVideoListener(vEl, "loadedmetadata", () => {
           setIsMediaLoading(false);
           videoRef.current?.play().catch(() => {});
         });
-        videoRef.current.addEventListener("error", () => {
+        bindVideoListener(vEl, "error", () => {
           onStreamError?.(camera);
           const hasRealFeed = media.feedUrl && !media.feedUrl.includes("unsplash.com");
           if (hasRealFeed) {
@@ -282,14 +368,20 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
     // 2.2 MP4 实况动态切片 (结合双缓冲后台静默探测更新)
     if (mediaType === "mp4" && videoSourceUrl) {
       if (videoRef.current) {
-        videoRef.current.muted = true;
-        videoRef.current.defaultMuted = true;
-        videoRef.current.src = videoSourceUrl;
-        videoRef.current.addEventListener("loadeddata", () => {
+        const vEl = videoRef.current;
+        vEl.muted = true;
+        vEl.defaultMuted = true;
+        vEl.src = videoSourceUrl;
+        bindVideoListener(vEl, "loadeddata", () => {
           setIsMediaLoading(false);
-          videoRef.current?.play().catch(() => {});
+          if (isInViewRef.current) {
+            videoRef.current?.play().catch(() => {});
+          } else {
+            pausedByOffscreenRef.current = true;
+            try { videoRef.current?.pause(); } catch {}
+          }
         });
-        videoRef.current.addEventListener("error", () => {
+        bindVideoListener(vEl, "error", () => {
           onStreamError?.(camera);
           const hasRealFeed = media.feedUrl && !media.feedUrl.includes("unsplash.com");
           if (hasRealFeed) {
@@ -322,25 +414,37 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
             v.play().catch(() => {});
           }
         };
-        videoRef.current.addEventListener("timeupdate", handleTimeUpdate);
+        bindVideoListener(vEl, "timeupdate", handleTimeUpdate);
 
-        // 每隔 60 秒在后台静默预缓冲可能生成的新版视频切片 (不打断当前正在播放的画面)
+        // 每隔 60 秒在后台静默预缓冲可能生成的新版视频切片 (页面不可见或离屏时暂停，销毁前释放预载节点)
         mp4Timer = setInterval(() => {
+          if (!isInViewRef.current || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
           const sep = videoSourceUrl.includes("?") ? "&" : "?";
           const probeUrl = `${videoSourceUrl}${sep}_t=${Date.now()}`;
+          if (activePreloadVideo) {
+            try {
+              activePreloadVideo.oncanplay = null;
+              activePreloadVideo.removeAttribute("src");
+              activePreloadVideo.load();
+            } catch (e) {}
+          }
           const preloadVideo = document.createElement("video");
           preloadVideo.preload = "auto";
           preloadVideo.muted = true;
           preloadVideo.src = probeUrl;
           preloadVideo.oncanplay = () => {
-            // 后台预加载完成，标记在下一个循环点平滑接替
             pendingUpdateUrlRef.current = probeUrl;
+            preloadVideo.oncanplay = null;
+            preloadVideo.removeAttribute("src");
+            preloadVideo.load();
+            if (activePreloadVideo === preloadVideo) activePreloadVideo = null;
           };
+          activePreloadVideo = preloadVideo;
         }, 60000);
       }
     }
 
-    // 2.3 实况快照轮询 (每 5 秒自动同步一次)
+    // 2.3 实况快照轮询 (每 5 秒自动同步一次，后台切走自动暂停)
     if (mediaType === "jpg" || mediaType === "image") {
       const base = media.feedUrl || media.url || media.posterUrl;
       if (base) {
@@ -348,18 +452,14 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
         setCurrentImgUrl(`${base}${sep}_t=${Date.now()}`);
 
         const imgTimer = setInterval(() => {
+          if (!isInViewRef.current || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
           setCurrentImgUrl(`${base}${sep}_t=${Date.now()}`);
           setRefreshCount((c) => c + 1);
         }, 5000);
 
         return () => {
-          clearTimeout(stallWatchdog);
           clearInterval(imgTimer);
-          if (videoEl) {
-            videoEl.removeEventListener("playing", handleClearWatchdog);
-            videoEl.removeEventListener("timeupdate", handleClearWatchdog);
-          }
-          cleanupVideo();
+          runCommonCleanup();
         };
       }
     }
@@ -384,6 +484,7 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
 
         // 每 6 秒后台向备用槽发起新流预热，避免到达服务端 ~8.9 秒断流上限
         const rolloverTimer = setInterval(() => {
+          if (!isInViewRef.current || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
           const cur = activeMjpegSlotRef.current;
           const standby = cur === 0 ? 1 : 0;
           setMjpegSlots((prev) => {
@@ -395,6 +496,7 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
 
         // 每 1 秒巡检当前活跃槽：若遇到提前断流 (complete && naturalWidth === 0)，立即用备用槽重连
         const mjpegWatchdog = setInterval(() => {
+          if (!isInViewRef.current || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
           const cur = activeMjpegSlotRef.current;
           const curEl = mjpegImgRefs.current[cur];
           if (curEl && curEl.complete && curEl.naturalWidth === 0) {
@@ -409,35 +511,28 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
         }, 1000);
 
         return () => {
-          clearTimeout(stallWatchdog);
           clearInterval(rolloverTimer);
           clearInterval(mjpegWatchdog);
           if (mjpegClearTimerRef.current) {
             clearTimeout(mjpegClearTimerRef.current);
             mjpegClearTimerRef.current = null;
           }
+          // 显式清空 img.src 以强制浏览器立即中止长连接 MJPEG 流
+          mjpegImgRefs.current.forEach((imgEl) => {
+            if (imgEl) {
+              try { imgEl.src = ""; } catch (e) {}
+            }
+          });
           setMjpegSlots(["", ""]);
-          if (videoEl) {
-            videoEl.removeEventListener("playing", handleClearWatchdog);
-            videoEl.removeEventListener("timeupdate", handleClearWatchdog);
-          }
-          cleanupVideo();
+          runCommonCleanup();
         };
       }
     }
 
     return () => {
-      clearTimeout(stallWatchdog);
-      if (videoEl) {
-        videoEl.removeEventListener("playing", handleClearWatchdog);
-        videoEl.removeEventListener("timeupdate", handleClearWatchdog);
-        videoEl.removeEventListener("enterpictureinpicture", handleEnterPip);
-        videoEl.removeEventListener("leavepictureinpicture", handleLeavePip);
-      }
-      if (mp4Timer) clearInterval(mp4Timer);
-      cleanupVideo();
+      runCommonCleanup();
     };
-  }, [camera]);
+  }, [camera, reconnectNonce]);
 
   if (!camera) return null;
 
@@ -456,33 +551,15 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
   const isMp4Clip = mediaType === "mp4";
   const isSnapshot = !isHlsOrLive && !isMp4Clip;
 
-  // 手动重新加载
+  // 手动重新加载（通过递增 reconnectNonce 让 HLS / MP4 / MJPEG 都能从报错/销毁态完整重建连接）
   const handleManualRefresh = () => {
     setIsMediaLoading(true);
     setMediaError(false);
     setFallbackToImage(false);
     pendingUpdateUrlRef.current = null;
 
-    if (mediaType === "hls" && hlsRef.current && media.streamUrl) {
-      hlsRef.current.loadSource(media.streamUrl);
-      hlsRef.current.attachMedia(videoRef.current);
-    } else if (mediaType === "mp4" && videoRef.current) {
-      const sep = media.streamUrl.includes("?") ? "&" : "?";
-      videoRef.current.src = `${media.streamUrl}${sep}_t=${Date.now()}`;
-      videoRef.current.play().catch(() => {});
-    } else if (mediaType === "mjpeg") {
-      const stream = media.streamUrl || media.feedUrl || media.url;
-      if (stream) {
-        const sep = stream.includes("?") ? "&" : "?";
-        const url = `${stream}${sep}_t=${Date.now()}`;
-        const standby = activeMjpegSlotRef.current === 0 ? 1 : 0;
-        mjpegFailsRef.current = 0;
-        setMjpegSlots((prev) => {
-          const next = [...prev];
-          next[standby] = url;
-          return next;
-        });
-      }
+    if (mediaType === "hls" || mediaType === "mp4" || mediaType === "mjpeg") {
+      setReconnectNonce((n) => n + 1);
     } else {
       const base = media.feedUrl || media.url || media.posterUrl;
       if (base) {
@@ -565,7 +642,7 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
       </div>
 
       {/* 视频/图像播放主视口 */}
-      <div className="livecam-media-container">
+      <div className="livecam-media-container" ref={mediaContainerRef}>
         {mediaError ? (
           <div className="livecam-media-fallback-error">
             <ShieldAlert size={36} color="#ff3d3d" />
@@ -720,8 +797,15 @@ export default function CameraViewer({ camera, onClose, onNextCamera, onStreamEr
             onLoad={() => setIsMediaLoading(false)}
             onError={() => {
               setIsMediaLoading(false);
-              if (media.posterUrl && currentImgUrl !== media.posterUrl) {
+              if (
+                media.posterUrl &&
+                !media.posterUrl.includes("unsplash.com") &&
+                currentImgUrl !== media.posterUrl
+              ) {
                 setCurrentImgUrl(media.posterUrl);
+              } else {
+                onStreamError?.(camera);
+                setMediaError(true);
               }
             }}
           />

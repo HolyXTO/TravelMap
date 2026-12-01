@@ -76,6 +76,7 @@ export async function handleSatelliteApi(req, res) {
   }
 
   const now = Date.now();
+  const forceRefresh = /[?&]refresh=1(?:&|$)/.test(url);
 
   // 初始化时先从磁盘缓存装载，避免重启 dev server 后频繁重拉 CelesTrak
   if (!memoryCatalog) {
@@ -87,7 +88,7 @@ export async function handleSatelliteApi(req, res) {
   }
 
   const cacheAgeMs = memoryFetchedAtMs ? now - memoryFetchedAtMs : Infinity;
-  if (memoryCatalog && cacheAgeMs < CACHE_TTL_MS) {
+  if (!forceRefresh && memoryCatalog && cacheAgeMs < CACHE_TTL_MS) {
     sendJson(res, {
       ...memoryCatalog,
       cacheHit: true,

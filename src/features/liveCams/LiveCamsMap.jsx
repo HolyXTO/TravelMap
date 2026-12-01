@@ -105,6 +105,7 @@ export default function LiveCamsMap({
   const onCancelFollowSatelliteRef = useRef(onCancelFollowSatellite);
   const satLayerRef = useRef(null);
   const satPointsMetaRef = useRef([]);
+  const hoverPopupRef = useRef(null);
 
   // 同步最新引用
   activeModuleTabRef.current = activeModuleTab;
@@ -431,6 +432,14 @@ export default function LiveCamsMap({
         console.warn("[LiveCamsMap] Projection/Sky init notice:", err);
       }
 
+      const escapeHtml = (str) =>
+        String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+
       // 1.2 悬停高科技信息浮标 (Hover Tooltip)
       const hoverPopup = new maplibregl.Popup({
         closeButton: false,
@@ -438,6 +447,7 @@ export default function LiveCamsMap({
         className: "livecam-hover-popup",
         offset: 8,
       });
+      hoverPopupRef.current = hoverPopup;
 
       const handleMouseEnter = (e) => {
         if (activeModuleTabRef.current !== "cameras") return;
@@ -459,9 +469,9 @@ export default function LiveCamsMap({
               `<div class="livecam-tip-content">
                 <div class="livecam-tip-header">
                   ${badgeHtml}
-                  <span class="livecam-tip-city">${p.city || ""}, ${p.country || ""}</span>
+                  <span class="livecam-tip-city">${escapeHtml(p.city || "")}, ${escapeHtml(p.country || "")}</span>
                 </div>
-                <div class="livecam-tip-name">${p.name || "CCTV Camera"}</div>
+                <div class="livecam-tip-name">${escapeHtml(p.name || "CCTV Camera")}</div>
               </div>`
             )
             .addTo(map);
@@ -543,8 +553,8 @@ export default function LiveCamsMap({
                 .setHTML(
                   `<div class="livecam-tip-content">
                     <div class="livecam-tip-header">
-                      <span class="livecam-tip-badge is-video" style="border-color:${catColor};color:${catColor};">✈️ ${p.callsign || "FLIGHT"}</span>
-                      <span class="livecam-tip-city">${p.model || "AIRCRAFT"} · ${p.country || ""}</span>
+                      <span class="livecam-tip-badge is-video" style="border-color:${catColor};color:${catColor};">✈️ ${escapeHtml(p.callsign || "FLIGHT")}</span>
+                      <span class="livecam-tip-city">${escapeHtml(p.model || "AIRCRAFT")} · ${escapeHtml(p.country || "")}</span>
                     </div>
                     <div class="livecam-tip-name" style="font-family:monospace;font-size:11px;color:#38bdf8;margin-top:2px;">
                       ALT: ${altM}m (${altFt.toLocaleString()}ft) · SPD: ${Math.round(p.speed_knots || 0)}kt · HDG: ${Math.round(p.heading || 0)}°
@@ -599,9 +609,13 @@ export default function LiveCamsMap({
           map.addLayer(satLayer);
         }
 
-        // 卫星地图指针交互 (悬浮提示 + GPU 离屏点击拾取 + 拖拽取消跟随)
+        // 卫星地图指针交互 (60ms 节流 GPU 离屏拾取，避免 mousemove 每像素同步 readPixels 卡顿)
+        let lastSatPickAt = 0;
         map.on("mousemove", (e) => {
           if (activeModuleTabRef.current !== "satellites" || !satLayerRef.current) return;
+          const nowTs = performance.now();
+          if (nowTs - lastSatPickAt < 60) return;
+          lastSatPickAt = nowTs;
           const idx = satLayerRef.current.pick(e.point.x, e.point.y);
           satLayerRef.current.setHovered(idx);
           const item = idx !== null ? satPointsMetaRef.current[idx] : null;
@@ -617,11 +631,11 @@ export default function LiveCamsMap({
             .setHTML(
               `<div class="livecam-tip-content">
                 <div class="livecam-tip-header">
-                  <span class="livecam-tip-badge is-video" style="border-color:${meta.color};color:${meta.color};">🛰️ ${item.sat.name}</span>
-                  <span class="livecam-tip-city">NORAD ${item.sat.noradId}</span>
+                  <span class="livecam-tip-badge is-video" style="border-color:${meta.color};color:${meta.color};">🛰️ ${escapeHtml(item.sat.name)}</span>
+                  <span class="livecam-tip-city">NORAD ${escapeHtml(item.sat.noradId)}</span>
                 </div>
                 <div class="livecam-tip-name" style="font-family:monospace;font-size:11px;color:#38bdf8;margin-top:2px;">
-                  ALT: ${item.altKm.toFixed(1)} km · VEL: ${Number.isFinite(item.velKmS) ? item.velKmS.toFixed(2) : "—"} km/s · ${meta.label}
+                  ALT: ${item.altKm.toFixed(1)} km · VEL: ${Number.isFinite(item.velKmS) ? item.velKmS.toFixed(2) : "—"} km/s · ${escapeHtml(meta.label)}
                 </div>
               </div>`,
             )
@@ -675,10 +689,16 @@ export default function LiveCamsMap({
 
       // 尺寸初次测量与渐进式校准 (仅在初始化时执行一次)
       map.resize();
-      setTimeout(() => map.resize(), 100);
-      setTimeout(() => map.resize(), 300);
+      resizeTimer1 = setTimeout(() => {
+        if (mapRef.current === map) map.resize();
+      }, 100);
+      resizeTimer2 = setTimeout(() => {
+        if (mapRef.current === map) map.resize();
+      }, 300);
     };
 
+    let resizeTimer1 = null;
+    let resizeTimer2 = null;
     if (map.isStyleLoaded() || map.loaded()) {
       setupInteractions();
     } else {
@@ -713,7 +733,16 @@ export default function LiveCamsMap({
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(dayNightTimer);
+      if (resizeTimer1) clearTimeout(resizeTimer1);
+      if (resizeTimer2) clearTimeout(resizeTimer2);
       resizeObserver.disconnect();
+      try {
+        hoverPopupRef.current?.remove();
+      } catch (e) {}
+      hoverPopupRef.current = null;
+      if (typeof window !== "undefined" && window.__maplibreMap === map) {
+        delete window.__maplibreMap;
+      }
       try {
         map.remove();
       } catch (e) {}
@@ -793,7 +822,7 @@ export default function LiveCamsMap({
     }
   }, [mapTheme]);
 
-  // 7. 重置全球视角 (复位至初始完美地球姿态)
+  // 7. 重置全球视角 (复位至初始完美地球姿态；不随 3D/2D 投影切换误触发)
   useEffect(() => {
     if (!resetTrigger) return;
     const map = mapRef.current;
@@ -807,7 +836,7 @@ export default function LiveCamsMap({
       padding: { top: 0, bottom: 34, left: 0, right: 0 },
       duration: 1200,
     });
-  }, [resetTrigger, projectionMode]);
+  }, [resetTrigger]);
 
   const hasInitialFlownRef = useRef(false);
 
@@ -861,20 +890,23 @@ export default function LiveCamsMap({
         satLayerRef.current.setVisible(isSatellites);
       }
 
-      // 卫星模式自动微缩地球以便完整显示外围卫星环；切回其他模式恢复标准视距
+      // 卫星模式自动微缩地球以便完整显示外围卫星环（从高倍率街景摄像头切到卫星时也自动退回可见视距，避免高于 SAT_MAX_ZOOM 空白）
       try {
         const curZoom = map.getZoom();
-        if (isSatellites && curZoom > 1.85 && curZoom <= 3.0) {
+        if (isSatellites && curZoom > 7.5) {
+          map.easeTo({ zoom: 2.2, duration: 850 });
+        } else if (isSatellites && curZoom > 1.85 && curZoom <= 3.0) {
           map.easeTo({ zoom: 1.4, duration: 750 });
         } else if (!isSatellites && curZoom < 1.65) {
           map.easeTo({ zoom: 2.3, duration: 750 });
         }
       } catch {}
 
-      // 切换选项卡时立即清除遗留的悬浮提示弹窗与手型光标
+      // 切换选项卡时通过 MapLibre 实例安全移除悬浮弹窗，而非直接销毁 DOM
       map.getCanvas().style.cursor = "";
-      const popups = document.querySelectorAll(".livecam-hover-popup");
-      popups.forEach((p) => p.remove());
+      try {
+        hoverPopupRef.current?.remove();
+      } catch {}
     };
 
     if (isLoadedRef.current || map.isStyleLoaded()) {
@@ -981,13 +1013,6 @@ export default function LiveCamsMap({
     layer.setPoints(pts);
     layer.setSelected(selectedInstanceIdx);
 
-    if (showOrbitTrack && selectedSatellite && selectedOrbit && selectedOrbit.noradId === selectedSatellite.noradId) {
-      const catColor = getCategoryMeta(selectedSatellite.category, false).color;
-      layer.setOrbit(selectedOrbit, parseColorInt(catColor, 0x38bdf8), 0x94a3b8);
-    } else {
-      layer.setOrbit(null);
-    }
-
     if (followSelectedSatellite && selectedCoords && !map.isMoving()) {
       map.easeTo({
         center: selectedCoords,
@@ -1001,10 +1026,26 @@ export default function LiveCamsMap({
     satelliteRevision,
     satellitePositionsRef,
     selectedSatellite,
-    selectedOrbit,
-    showOrbitTrack,
     followSelectedSatellite,
   ]);
+
+  // 11.1 独立更新选中卫星轨道线 GPU 缓冲（仅在轨道数据或显隐改变时触发，避免 1Hz 位置刷新反复重建 VBO）
+  useEffect(() => {
+    const layer = satLayerRef.current;
+    if (!layer) return;
+    if (
+      activeModuleTab === "satellites" &&
+      showOrbitTrack &&
+      selectedSatellite &&
+      selectedOrbit &&
+      selectedOrbit.noradId === selectedSatellite.noradId
+    ) {
+      const catColor = getCategoryMeta(selectedSatellite.category, false).color;
+      layer.setOrbit(selectedOrbit, parseColorInt(catColor, 0x38bdf8), 0x94a3b8);
+    } else {
+      layer.setOrbit(null);
+    }
+  }, [activeModuleTab, showOrbitTrack, selectedSatellite, selectedOrbit]);
 
   return (
     <div className="livecam-map-wrapper" style={{ position: "relative", width: "100%", height: "100%" }}>

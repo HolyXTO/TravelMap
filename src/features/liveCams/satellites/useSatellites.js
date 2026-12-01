@@ -65,40 +65,40 @@ export function useSatellites({ enabled }) {
     }
     return map;
   }, [catalog]);
+  const noradToIndexRef = useRef(noradToIndex);
+  noradToIndexRef.current = noradToIndex;
+  const propagateInFlightRef = useRef(false);
 
-  const readTelemetryForNorad = useCallback(
-    (noradId, posStore) => {
-      if (!noradId || !catalogRef.current?.satellites) return null;
-      const idx = noradToIndex.get(String(noradId));
-      if (idx === undefined) return null;
-      const sat = catalogRef.current.satellites[idx];
-      const buf = posStore?.data;
-      if (!buf || idx * 4 + 3 >= buf.length) return null;
+  const readTelemetryForNorad = useCallback((noradId, posStore) => {
+    if (!noradId || !catalogRef.current?.satellites) return null;
+    const idx = noradToIndexRef.current.get(String(noradId));
+    if (idx === undefined) return null;
+    const sat = catalogRef.current.satellites[idx];
+    const buf = posStore?.data;
+    if (!buf || idx * 4 + 3 >= buf.length) return null;
 
-      const offset = idx * 4;
-      const lng = buf[offset];
-      const lat = buf[offset + 1];
-      const altKm = buf[offset + 2];
-      const velKmS = buf[offset + 3];
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(altKm)) {
-        return null;
-      }
+    const offset = idx * 4;
+    const lng = buf[offset];
+    const lat = buf[offset + 1];
+    const altKm = buf[offset + 2];
+    const velKmS = buf[offset + 3];
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(altKm)) {
+      return null;
+    }
 
-      const periodMinutes = computePeriodFromOmm(sat);
+    const periodMinutes = computePeriodFromOmm(sat);
 
-      return {
-        noradId: sat.noradId,
-        lat,
-        lng,
-        altKm,
-        velKmS,
-        periodMinutes,
-        timestampMs: posStore.timestampMs || Date.now(),
-        elementSetId: posStore.elementSetId,
-      };
-    },
-    [noradToIndex],
-  );
+    return {
+      noradId: sat.noradId,
+      lat,
+      lng,
+      altKm,
+      velKmS,
+      periodMinutes,
+      timestampMs: posStore.timestampMs || Date.now(),
+      elementSetId: posStore.elementSetId,
+    };
+  }, []);
 
   // 请求单星过去/未来轨道轨迹（Worker 内按同源 elementSetId 计算）
   const requestOrbitForSelected = useCallback((noradId, timestampMs = Date.now()) => {
@@ -153,11 +153,17 @@ export function useSatellites({ enabled }) {
     });
     workerRef.current = worker;
 
+    worker.onerror = (err) => {
+      propagateInFlightRef.current = false;
+      console.warn("[useSatellites] SGP4 worker error:", err?.message || err);
+    };
+
     worker.onmessage = (event) => {
       const msg = event?.data;
       if (!msg || !msg.type) return;
 
       if (msg.type === "POSITIONS") {
+        propagateInFlightRef.current = false;
         const floatArray = new Float32Array(msg.buffer);
         const store = {
           elementSetId: msg.elementSetId,
@@ -198,19 +204,8 @@ export function useSatellites({ enabled }) {
       }
     };
 
-    if (catalogRef.current?.satellites?.length > 0) {
-      worker.postMessage({
-        type: "INIT_CATALOG",
-        elementSetId: catalogRef.current.elementSetId,
-        satellites: catalogRef.current.satellites.map((s) => ({
-          noradId: s.noradId,
-          omm: s.omm,
-        })),
-        timestampMs: Date.now(),
-      });
-    }
-
     return () => {
+      propagateInFlightRef.current = false;
       worker.terminate();
       if (workerRef.current === worker) {
         workerRef.current = null;
@@ -218,10 +213,11 @@ export function useSatellites({ enabled }) {
     };
   }, [enabled, readTelemetryForNorad]);
 
-  // 3. 目录变更或重连 Worker 时注入目录
+  // 3. 目录变更或重连 Worker 时注入目录 (唯一注入入口，彻底杜绝双 Worker 启动与双倍 INIT_CATALOG)
   useEffect(() => {
     if (!enabled || !catalog?.satellites?.length || !workerRef.current) return;
     const nowMs = Date.now();
+    propagateInFlightRef.current = true;
     workerRef.current.postMessage({
       type: "INIT_CATALOG",
       elementSetId: catalog.elementSetId,
@@ -237,7 +233,7 @@ export function useSatellites({ enabled }) {
     }
   }, [enabled, catalog, requestOrbitForSelected]);
 
-  // 4. 1Hz 连续推进时钟 + 标签页可见性恢复立即跳算
+  // 4. 1Hz 连续推进时钟 + 标签页可见性恢复立即跳算 (带背压保护，防止低端机消息堆积)
   useEffect(() => {
     if (!enabled || !catalog?.elementSetId) return undefined;
 
@@ -246,11 +242,13 @@ export function useSatellites({ enabled }) {
     const triggerTick = () => {
       if (!enabledRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (propagateInFlightRef.current) return;
       const worker = workerRef.current;
       const activeCatalog = catalogRef.current;
       if (!worker || !activeCatalog) return;
 
       const nowMs = Date.now();
+      propagateInFlightRef.current = true;
       worker.postMessage({
         type: "PROPAGATE_ALL",
         elementSetId: activeCatalog.elementSetId,

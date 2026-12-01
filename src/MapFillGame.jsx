@@ -197,50 +197,59 @@ function deduplicateLeaderboard(list = []) {
 }
 
 // 从 Supabase 云端拉取地图填充排行榜（各设备统一从云端获取完全一致的数据）
+let dedicatedMapFillTableUnavailable = false;
+
 async function fetchCloudMapFillLeaderboards(mode = "china") {
   if (!supabase) return null;
   const isWorld = mode === "world";
   const isProv = mode === "province";
   const defaultTotal = isWorld ? 197 : (isProv ? 34 : 389);
 
-  // 1. 尝试单独的 map_fill_leaderboards 专属表
-  try {
-    const { data: dedicated, error: dErr } = await supabase
-      .from("map_fill_leaderboards")
-      .select("*")
-      .eq("mode", mode)
-      .gt("score", 0)
-      .order("score", { ascending: false })
-      .order("elapsed_seconds", { ascending: true })
-      .order("date", { ascending: false })
-      .limit(2000);
+  // 1. 尝试单独的 map_fill_leaderboards 专属表（若尚未建表返回 404/PGRST205 则缓存标记避免重复请求）
+  if (!dedicatedMapFillTableUnavailable) {
+    try {
+      const { data: dedicated, error: dErr, status } = await supabase
+        .from("map_fill_leaderboards")
+        .select("*")
+        .eq("mode", mode)
+        .gt("score", 0)
+        .order("score", { ascending: false })
+        .order("elapsed_seconds", { ascending: true })
+        .order("date", { ascending: false })
+        .limit(2000);
 
-    if (!dErr && Array.isArray(dedicated) && dedicated.length > 0) {
-      const formatted = dedicated
-        .filter((r) => !isMockRecord({ id: r.id, playerName: r.player_name }))
-        .map((r) => ({
-          id: r.id,
-          playerName: r.player_name,
-          score: r.score,
-          total: r.total || defaultTotal,
-          elapsedSeconds: r.elapsed_seconds,
-          apm: r.apm,
-          title: r.title || getRatingTitle(r.score, mode),
-          date: r.date,
-          mode: r.mode,
-        }));
-      return deduplicateLeaderboard(formatted);
+      if (dErr && (status === 404 || dErr.code === "PGRST205" || dErr.code === "42P01")) {
+        dedicatedMapFillTableUnavailable = true;
+      }
+
+      if (!dErr && Array.isArray(dedicated) && dedicated.length > 0) {
+        const formatted = dedicated
+          .filter((r) => !isMockRecord({ id: r.id, playerName: r.player_name }))
+          .map((r) => ({
+            id: r.id,
+            playerName: r.player_name,
+            score: r.score,
+            total: r.total || defaultTotal,
+            elapsedSeconds: r.elapsed_seconds,
+            apm: r.apm,
+            title: r.title || getRatingTitle(r.score, mode),
+            date: r.date,
+            mode: r.mode,
+          }));
+        return deduplicateLeaderboard(formatted);
+      }
+    } catch (e) {
+      // 继续尝试通用表
     }
-  } catch (e) {
-    // 继续尝试通用表
   }
 
-  // 2. 兼容使用 travel_guess_leaderboards 表跨设备同步
+  // 2. 兼容使用 travel_guess_leaderboards 表跨设备同步 (仅筛选 mapfill 前缀，避免拉取 6000 条图寻记录)
   try {
     const prefix = `mapfill-${mode}-`;
     const { data, error } = await supabase
       .from("travel_guess_leaderboards")
       .select("*")
+      .like("id", `${prefix}%`)
       .gt("score", 0)
       .order("score", { ascending: false })
       .order("best_dist", { ascending: true })
@@ -463,6 +472,31 @@ function MapFillGame() {
   const inputRef = useRef(null);
   const timerRef = useRef(null);
   const toastTimerRef = useRef(null);
+  const focusTimerRef = useRef(null);
+  const syncStateTimerRef = useRef(null);
+  const activeDragCleanupRef = useRef(null);
+  const pinchStateRef = useRef(null);
+  const isComposingRef = useRef(false);
+
+  const chinaBoardRef = useRef(chinaLeaderboard);
+  const provinceBoardRef = useRef(provinceLeaderboard);
+  const worldBoardRef = useRef(worldLeaderboard);
+  chinaBoardRef.current = chinaLeaderboard;
+  provinceBoardRef.current = provinceLeaderboard;
+  worldBoardRef.current = worldLeaderboard;
+
+  // 组件卸载清理所有定时器与活跃拖拽监听
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
+      if (activeDragCleanupRef.current) {
+        activeDragCleanupRef.current();
+        activeDragCleanupRef.current = null;
+      }
+    };
+  }, []);
 
   // 同步 zoom 到 ref 并更新 DOM 节点属性
   useEffect(() => {
@@ -475,16 +509,31 @@ function MapFillGame() {
     }
   }, [zoom]);
 
-  // 修改玩家名
+  // 修改玩家名（输入中允许清空与空格，失焦时归整默认值）
   const handlePlayerNameChange = (newName) => {
-    const trimmed = (newName || "").trim() || "旅行探险家";
-    setPlayerName(trimmed);
+    setPlayerName(newName);
+    const trimmed = (newName || "").trim();
+    if (trimmed) {
+      try {
+        localStorage.setItem("map_fill_player_name", trimmed);
+      } catch (e) {
+        console.warn(e);
+      }
+    }
+  };
+
+  const handlePlayerNameBlur = () => {
+    const trimmed = (playerName || "").trim() || "旅行探险家";
+    if (trimmed !== playerName) setPlayerName(trimmed);
     try {
       localStorage.setItem("map_fill_player_name", trimmed);
     } catch (e) {
       console.warn(e);
     }
   };
+
+  // 预计算别名条目用于检测前缀冲突（如 几内亚 -> 几内亚比绍, 印度 -> 印度尼西亚, 嘉义 -> 嘉义县）
+  const aliasEntries = useMemo(() => Object.entries(aliasMap || {}), [aliasMap]);
 
   // 快速查找 Map
   const cityById = useMemo(() => {
@@ -705,8 +754,13 @@ function MapFillGame() {
         mode,
       };
 
-      // 即时计算本地排位以供战报弹窗展示
-      const currentBoard = mode === "world" ? worldLeaderboard : mode === "province" ? provinceLeaderboard : chinaLeaderboard;
+      // 即时计算本地排位以供战报弹窗展示（通过 ref 读取最新榜单避免闭包过期）
+      const currentBoard =
+        mode === "world"
+          ? worldBoardRef.current
+          : mode === "province"
+          ? provinceBoardRef.current
+          : chinaBoardRef.current;
       const initialClean = deduplicateLeaderboard([newEntry, ...currentBoard]);
       const initialRank = initialClean.findIndex((r) => r.id === newEntry.id) + 1;
       setLatestRecordInfo({
@@ -823,6 +877,8 @@ function MapFillGame() {
     setInputVal("");
     setLastGuessedCity(null);
     setShowResultModal(false);
+    setSurrenderModalOpen(false);
+    setLatestRecordInfo(null);
     setActiveRegionTab("all");
     setHoveredCity(null);
     handleResetZoom();
@@ -847,7 +903,8 @@ function MapFillGame() {
             setGameState("playing");
             setShowResultModal(false);
             setZoom({ scale: 1, x: 0, y: 0 });
-            setTimeout(() => {
+            if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+            focusTimerRef.current = setTimeout(() => {
               if (inputRef.current) inputRef.current.focus();
             }, 120);
             return;
@@ -868,8 +925,10 @@ function MapFillGame() {
     setLastGuessedCity(null);
     setGameState("playing");
     setShowResultModal(false);
+    setSurrenderModalOpen(false);
     setZoom({ scale: 1, x: 0, y: 0 });
-    setTimeout(() => {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = setTimeout(() => {
       if (inputRef.current) inputRef.current.focus();
     }, 120);
   };
@@ -936,24 +995,45 @@ function MapFillGame() {
     }
   };
 
-  // 输入监听与命中判定（极速 0 延迟秒清 + 实时防丢自动缓存）
-  const handleInputChange = (e) => {
-    const val = e.target.value;
-    setInputVal(val);
+  // 判断当前输入是否存在更长的尚未填出的地名别名（防止 几内亚/几内亚比绍、印度/印度尼西亚、嘉义/嘉义县 等前缀截断）
+  const hasLongerUnguessedExtension = useCallback(
+    (normalizedInput, matchedId) => {
+      if (!normalizedInput) return false;
+      for (const [alias, targetId] of aliasEntries) {
+        if (
+          targetId !== matchedId &&
+          !guessedIds.has(targetId) &&
+          alias.length > normalizedInput.length &&
+          alias.startsWith(normalizedInput)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [aliasEntries, guessedIds]
+  );
 
-    if (gameState !== "playing") return;
+  // 执行命中判定（allowAmbiguous = true 表示用户主动按回车确认较短前缀地名）
+  const evaluateInputMatch = useCallback(
+    (rawVal, allowAmbiguous = false) => {
+      if (gameState !== "playing") return false;
+      const trimmed = (rawVal || "").trim().toLowerCase();
+      if (!trimmed) return false;
 
-    const trimmed = val.trim().toLowerCase();
-    if (!trimmed) return;
+      const matchedId = aliasMap[trimmed];
+      if (!matchedId) return false;
 
-    // 查找别名表
-    const matchedId = aliasMap[trimmed];
-    if (matchedId) {
+      // 若还有以当前词为前缀的更长未填地名且用户未按回车确认，暂不清空输入框，继续等待输入
+      if (!allowAmbiguous && hasLongerUnguessedExtension(trimmed, matchedId)) {
+        return false;
+      }
+
       if (guessedIds.has(matchedId)) {
         const item = cityById.get(matchedId);
-        showToast(`「${item ? (item.fullName || item.name) : matchedId}」之前已经填过啦！`, "warning");
+        showToast(`「${item ? item.fullName || item.name : matchedId}」之前已经填过啦！`, "warning");
         setInputVal("");
-        return;
+        return true;
       }
 
       // 命中新行政区 / 省份 / 国家！
@@ -1001,17 +1081,56 @@ function MapFillGame() {
           "success"
         );
       }
+      return true;
+    },
+    [
+      gameState,
+      aliasMap,
+      hasLongerUnguessedExtension,
+      guessedIds,
+      cityById,
+      showToast,
+      activeMapMode,
+      elapsedSeconds,
+      isWorldMode,
+      isProvinceMode,
+      totalCount,
+      recordToLeaderboard,
+    ]
+  );
+
+  // 当前输入是否恰好命中一个短前缀地名（按回车即可直接点亮，或继续输入完整长地名）
+  const pendingAmbiguousMatch = useMemo(() => {
+    if (gameState !== "playing") return null;
+    const trimmed = (inputVal || "").trim().toLowerCase();
+    if (!trimmed) return null;
+    const matchedId = aliasMap[trimmed];
+    if (!matchedId || guessedIds.has(matchedId)) return null;
+    if (!hasLongerUnguessedExtension(trimmed, matchedId)) return null;
+    return cityById.get(matchedId) || null;
+  }, [gameState, inputVal, aliasMap, guessedIds, hasLongerUnguessedExtension, cityById]);
+
+  // 输入监听与命中判定（无歧义时 0 延迟秒清；存在更长前缀词时保留输入，支持继续打字或回车提交）
+  const handleInputChange = (e) => {
+    const val = e.target.value;
+    setInputVal(val);
+    if (isComposingRef.current) return;
+    evaluateInputMatch(val, false);
+  };
+
+  const handleInputKeyDown = (e) => {
+    if (e.key === "Enter" && !isComposingRef.current) {
+      e.preventDefault();
+      evaluateInputMatch(inputVal, true);
     }
   };
 
   // =========================================================================
-  // 精准以鼠标光标为中心的等比丝滑缩放引擎 (Zoom to Mouse Position)
+  // 精准以鼠标光标为中心的等比丝滑缩放引擎 (Zoom to Mouse Position + 触屏双指缩放)
   // =========================================================================
   useEffect(() => {
     const container = mapSvgContainerRef.current;
-    if (!container) return;
-
-    let syncStateTimer = null;
+    if (!container) return undefined;
 
     const onWheel = (e) => {
       e.preventDefault();
@@ -1049,30 +1168,108 @@ function MapFillGame() {
         );
       }
 
-      if (syncStateTimer) clearTimeout(syncStateTimer);
-      syncStateTimer = setTimeout(() => {
+      if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
+      syncStateTimerRef.current = setTimeout(() => {
         setZoom({ scale: newScale, x: newX, y: newY });
       }, 80);
     };
 
+    // 双指触控缩放 (Mobile Pinch-to-Zoom)
+    const onTouchStart = (e) => {
+      if (e.touches.length === 2) {
+        const [t1, t2] = e.touches;
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) / 2;
+        const midY = (t1.clientY + t2.clientY) / 2;
+        pinchStateRef.current = {
+          startDist: Math.max(dist, 1),
+          startMidX: midX,
+          startMidY: midY,
+          startTransform: { ...zoomRef.current },
+        };
+      }
+    };
+
+    const onTouchMove = (e) => {
+      if (e.touches.length !== 2 || !pinchStateRef.current) return;
+      e.preventDefault();
+      const svg = svgRef.current;
+      if (!svg) return;
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return;
+
+      const [t1, t2] = e.touches;
+      const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+      const midX = (t1.clientX + t2.clientX) / 2;
+      const midY = (t1.clientY + t2.clientY) / 2;
+
+      const { startDist, startMidX, startMidY, startTransform } = pinchStateRef.current;
+      const ptStart = svg.createSVGPoint();
+      ptStart.x = startMidX;
+      ptStart.y = startMidY;
+      const svgStart = ptStart.matrixTransform(ctm.inverse());
+
+      const ptCur = svg.createSVGPoint();
+      ptCur.x = midX;
+      ptCur.y = midY;
+      const svgCur = ptCur.matrixTransform(ctm.inverse());
+
+      const ratio = dist / startDist;
+      const newScale = Math.min(Math.max(startTransform.scale * ratio, 0.6), 12);
+      const scaleChange = newScale / startTransform.scale;
+      const newX = svgCur.x - (svgStart.x - startTransform.x) * scaleChange;
+      const newY = svgCur.y - (svgStart.y - startTransform.y) * scaleChange;
+
+      zoomRef.current = { scale: newScale, x: newX, y: newY };
+      if (svgGroupRef.current) {
+        svgGroupRef.current.setAttribute(
+          "transform",
+          `translate(${newX}, ${newY}) scale(${newScale})`
+        );
+      }
+    };
+
+    const onTouchEnd = (e) => {
+      if (e.touches.length < 2 && pinchStateRef.current) {
+        pinchStateRef.current = null;
+        setZoom({ ...zoomRef.current });
+      }
+    };
+
     container.addEventListener("wheel", onWheel, { passive: false });
+    container.addEventListener("touchstart", onTouchStart, { passive: true });
+    container.addEventListener("touchmove", onTouchMove, { passive: false });
+    container.addEventListener("touchend", onTouchEnd, { passive: true });
+    container.addEventListener("touchcancel", onTouchEnd, { passive: true });
     return () => {
       container.removeEventListener("wheel", onWheel);
-      if (syncStateTimer) clearTimeout(syncStateTimer);
+      container.removeEventListener("touchstart", onTouchStart);
+      container.removeEventListener("touchmove", onTouchMove);
+      container.removeEventListener("touchend", onTouchEnd);
+      container.removeEventListener("touchcancel", onTouchEnd);
+      if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
     };
   }, [gameState]);
 
   // =========================================================================
-  // 120 FPS 极速跟手拖拽漫游引擎 (Direct DOM Pan)
+  // 120 FPS 极速跟手拖拽漫游引擎 (Direct DOM Pan - 同时兼容鼠标与触屏单指拖拽)
   // =========================================================================
-  const handleMouseDown = (e) => {
-    if (e.button !== 0) return; // 仅左键拖拽
+  const handlePointerDown = (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest(".map-fill-view-tools")) return;
+    if (pinchStateRef.current) return;
     const svg = svgRef.current;
     if (!svg) return;
 
     const ctm = svg.getScreenCTM();
     if (!ctm) return;
 
+    if (activeDragCleanupRef.current) {
+      activeDragCleanupRef.current();
+      activeDragCleanupRef.current = null;
+    }
+
+    const activePointerId = e.pointerId;
     const pt = svg.createSVGPoint();
     pt.x = e.clientX;
     pt.y = e.clientY;
@@ -1082,8 +1279,8 @@ function MapFillGame() {
     isDraggingRef.current = true;
     setIsDragging(true);
 
-    const handleWindowMouseMove = (moveEvent) => {
-      if (!isDraggingRef.current) return;
+    const handleWindowPointerMove = (moveEvent) => {
+      if (!isDraggingRef.current || moveEvent.pointerId !== activePointerId || pinchStateRef.current) return;
       const curPt = svg.createSVGPoint();
       curPt.x = moveEvent.clientX;
       curPt.y = moveEvent.clientY;
@@ -1108,22 +1305,32 @@ function MapFillGame() {
       }
     };
 
-    const handleWindowMouseUp = () => {
+    const cleanupDrag = () => {
       if (isDraggingRef.current) {
         isDraggingRef.current = false;
         setIsDragging(false);
         setZoom({ ...zoomRef.current });
       }
-      window.removeEventListener("mousemove", handleWindowMouseMove);
-      window.removeEventListener("mouseup", handleWindowMouseUp);
+      window.removeEventListener("pointermove", handleWindowPointerMove);
+      window.removeEventListener("pointerup", handleWindowPointerUp);
+      window.removeEventListener("pointercancel", handleWindowPointerUp);
     };
 
-    window.addEventListener("mousemove", handleWindowMouseMove);
-    window.addEventListener("mouseup", handleWindowMouseUp);
+    const handleWindowPointerUp = (upEvent) => {
+      if (upEvent && upEvent.pointerId !== activePointerId) return;
+      cleanupDrag();
+      activeDragCleanupRef.current = null;
+    };
+
+    activeDragCleanupRef.current = cleanupDrag;
+    window.addEventListener("pointermove", handleWindowPointerMove);
+    window.addEventListener("pointerup", handleWindowPointerUp);
+    window.addEventListener("pointercancel", handleWindowPointerUp);
   };
 
   // 工具栏缩放按钮：以视口中心为基准
   const handleZoomIn = () => {
+    if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
     const current = zoomRef.current;
     const newScale = Math.min(current.scale * 1.3, 12);
     const cx = isWorldMode ? 400 : (isProvinceMode ? 145 : 400);
@@ -1142,6 +1349,7 @@ function MapFillGame() {
   };
 
   const handleZoomOut = () => {
+    if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
     const current = zoomRef.current;
     const newScale = Math.max(current.scale * 0.76, 0.6);
     const cx = isWorldMode ? 400 : (isProvinceMode ? 145 : 400);
@@ -1160,6 +1368,7 @@ function MapFillGame() {
   };
 
   const handleResetZoom = () => {
+    if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
     zoomRef.current = { scale: 1, x: 0, y: 0 };
     if (svgGroupRef.current) {
       svgGroupRef.current.setAttribute("transform", "translate(0, 0) scale(1)");
@@ -1170,6 +1379,7 @@ function MapFillGame() {
   // 聚焦到指定城市 / 省份 / 国家
   const handleFocusCity = (item) => {
     if (!item || !item.bbox) return;
+    if (syncStateTimerRef.current) clearTimeout(syncStateTimerRef.current);
     const defaultCx = isWorldMode ? 400 : (isProvinceMode ? 145 : 400);
     const defaultCy = isWorldMode ? 273.5 : (isProvinceMode ? 179.5 : 240);
 
@@ -1443,6 +1653,7 @@ function MapFillGame() {
                     maxLength={16}
                     value={playerName}
                     onChange={(e) => handlePlayerNameChange(e.target.value)}
+                    onBlur={handlePlayerNameBlur}
                   />
                 </div>
               </div>
@@ -1575,6 +1786,18 @@ function MapFillGame() {
                   className="map-fill-main-input"
                   value={inputVal}
                   onChange={handleInputChange}
+                  onKeyDown={handleInputKeyDown}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={(e) => {
+                    isComposingRef.current = false;
+                    evaluateInputMatch(e.currentTarget.value, false);
+                  }}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   disabled={gameState === "surrendered" || gameState === "completed"}
                   placeholder={
                     isWorldMode
@@ -1584,6 +1807,28 @@ function MapFillGame() {
                       : "输入地名，无需回车立即点亮..."
                   }
                 />
+                {pendingAmbiguousMatch && (
+                  <button
+                    type="button"
+                    className="input-confirm-chip"
+                    onClick={() => evaluateInputMatch(inputVal, true)}
+                    title="按回车确认点亮当前地名，或继续输入更长地名"
+                    style={{
+                      flexShrink: 0,
+                      border: "1px solid rgba(16, 185, 129, 0.4)",
+                      background: "rgba(16, 185, 129, 0.14)",
+                      color: "#047857",
+                      borderRadius: "999px",
+                      padding: "2px 9px",
+                      fontSize: "12px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    ↵ {pendingAmbiguousMatch.name}
+                  </button>
+                )}
                 {inputVal && (
                   <button
                     type="button"
@@ -1686,7 +1931,7 @@ function MapFillGame() {
             <div
               ref={mapSvgContainerRef}
               className={`map-fill-viewport ${isDragging ? "is-dragging" : ""}`}
-              onMouseDown={handleMouseDown}
+              onPointerDown={handlePointerDown}
             >
               {/* 地图悬浮工具箱 (放大、缩小、重置视角) */}
               <div className="map-fill-view-tools">

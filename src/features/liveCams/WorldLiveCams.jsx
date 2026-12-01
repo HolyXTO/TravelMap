@@ -32,7 +32,7 @@ import { useSatellites } from "./satellites/useSatellites";
 import LiveCamsStatusBar from "./LiveCamsStatusBar";
 import MapThemeModal from "./components/MapThemeModal";
 import { RAW_CAMERAS, filterCameras, loadFullCamerasData } from "./services/cameraCatalog";
-import { fetchFlightsData, fetchFlightRoute } from "./services/flightService";
+import { fetchFlightsData, fetchFlightRoute, filterFlights } from "./services/flightService";
 import {
   getSavedMapTheme,
   saveMapTheme,
@@ -41,10 +41,7 @@ import {
 } from "./utils/mapTheme";
 import "./liveCams.css";
 
-const INITIAL_CAMERA =
-  RAW_CAMERAS.find((c) => c.id === "tfl-JamCams_00001.09096") ||
-  RAW_CAMERAS[0] ||
-  null;
+const PREFERRED_INITIAL_CAMERA_ID = "tfl-JamCams_00001.09096";
 
 export default function WorldLiveCams({
   activeTab: propActiveTab,
@@ -69,7 +66,7 @@ export default function WorldLiveCams({
   const [selectedContinent, setSelectedContinent] = useState("all");
   const [streamFilter, setStreamFilter] = useState("all"); // 'all' | 'live' | 'snapshot'
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedCamera, setSelectedCamera] = useState(INITIAL_CAMERA);
+  const [selectedCamera, setSelectedCamera] = useState(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [resetTrigger, setResetTrigger] = useState(0);
@@ -106,7 +103,7 @@ export default function WorldLiveCams({
   const [flightSearchQuery, setFlightSearchQuery] = useState("");
   const [flightRouteData, setFlightRouteData] = useState(null);
   const [flightRouteLoading, setFlightRouteLoading] = useState(false);
-  const [isFlightsLoading, setIsFlightsLoading] = useState(true);
+  const [isFlightsLoading, setIsFlightsLoading] = useState(false);
 
   useEffect(() => {
     if (activeModuleTab !== "aviation") {
@@ -161,13 +158,18 @@ export default function WorldLiveCams({
     [mapInstance],
   );
 
-  // 异步加载全球实时航班
+  // 异步加载全球实时航班（刷新时同步当前已选中航班的遥测坐标与高度）
   const loadFlights = useCallback(async () => {
     setIsFlightsLoading(true);
     try {
       const data = await fetchFlightsData();
       if (data && data.all && data.all.length > 0) {
         setFlightsData(data);
+        setSelectedFlight((prev) => {
+          if (!prev) return null;
+          const updated = data.all.find((f) => f.icao24 === prev.icao24);
+          return updated || prev;
+        });
       }
     } catch (e) {
       console.warn("[WorldLiveCams] Flights load notice:", e);
@@ -176,12 +178,36 @@ export default function WorldLiveCams({
     }
   }, []);
 
-  // 当切换到航班选项卡或初始装载时加载航班数据，并配置 60 秒静默定时轮询
+  // 仅在航班选项卡激活且页面处于前台可见时加载与轮询，避免后台和切页空跑
   useEffect(() => {
+    if (activeModuleTab !== "aviation") return undefined;
     loadFlights();
-    const interval = setInterval(loadFlights, 60000);
-    return () => clearInterval(interval);
-  }, [loadFlights]);
+    const interval = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        loadFlights();
+      }
+    }, 60000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        loadFlights();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [activeModuleTab, loadFlights]);
+
+  // 地图与左侧航班侧栏共享同一套过滤结果
+  const displayedFlights = useMemo(() => {
+    return filterFlights({
+      flights: flightsData?.all || [],
+      category: selectedFlightCategory,
+      searchQuery: flightSearchQuery,
+      limit: 0,
+    });
+  }, [flightsData?.all, selectedFlightCategory, flightSearchQuery]);
 
   // 当选中某架飞机时，自动解析其起降大圆航线 (确保只在 callsign/icao24 改变时触发，避免位置微动打断航线)
   useEffect(() => {
@@ -239,23 +265,32 @@ export default function WorldLiveCams({
     }
   }, [mapInstance]);
 
-  // 聚焦全航线视角 (将起降机场与大圆航线完整框选在屏幕可视区内)
+  // 聚焦全航线视角 (将起降机场与大圆航线完整框选在屏幕可视区内，兼容跨越 180° 日界线航线)
   const handleFitFlightRoute = useCallback(() => {
     if (!mapInstance || !flightRouteData || !flightRouteData.found) return;
     const { origin, destination } = flightRouteData;
     if (!origin || !destination) return;
     try {
-      const minLng = Math.min(origin.lng, destination.lng);
-      const maxLng = Math.max(origin.lng, destination.lng);
+      let oLng = origin.lng;
+      let dLng = destination.lng;
+      if (Math.abs(oLng - dLng) > 180) {
+        if (oLng < 0) oLng += 360;
+        if (dLng < 0) dLng += 360;
+      }
+      const minLng = Math.min(oLng, dLng);
+      const maxLng = Math.max(oLng, dLng);
       const minLat = Math.min(origin.lat, destination.lat);
       const maxLat = Math.max(origin.lat, destination.lat);
+      const isCompact = typeof window !== "undefined" && window.innerWidth <= 900;
       mapInstance.fitBounds(
         [
           [minLng, minLat],
           [maxLng, maxLat],
         ],
         {
-          padding: { top: 90, bottom: 90, left: 340, right: 380 },
+          padding: isCompact
+            ? { top: 64, bottom: 64, left: 32, right: 32 }
+            : { top: 90, bottom: 90, left: 340, right: 380 },
           maxZoom: 6.5,
           duration: 1100,
           essential: true,
@@ -291,13 +326,23 @@ export default function WorldLiveCams({
     handleSelectFlight(targetFlight);
   }, [flightsData, selectedFlight, handleSelectFlight]);
 
-  // 异步加载全球 45,000+ 全量摄像头网络
+  // 异步加载全球 45,000+ 全量摄像头网络，并在首帧加载后自动选择并探测初始默认探头
   useEffect(() => {
+    let cancelled = false;
     loadFullCamerasData().then((fullList) => {
-      if (fullList && fullList.length > 0) {
-        setAllCameras(fullList);
+      if (cancelled || !fullList || fullList.length === 0) return;
+      setAllCameras(fullList);
+      if (!hasUserSelectedCameraRef.current) {
+        const defaultCam =
+          fullList.find((c) => c.id === PREFERRED_INITIAL_CAMERA_ID) || fullList[0] || null;
+        if (defaultCam) {
+          setSelectedCamera((prev) => prev || defaultCam);
+        }
       }
     });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // 监听地图实时缩放等级 (用于自适应面板明暗主题)
@@ -441,17 +486,21 @@ export default function WorldLiveCams({
     [allCameras]
   );
 
-  // 启动时主动探测默认英国伦敦摄像头是否可用；若源站 404/断流且用户尚未手动选择，则立即切换为随机可用动态摄像头
+  // 当初始默认伦敦摄像头加载后主动探测其是否可用；若源站 404/断流且用户尚未手动选择，则切换为随机可用动态摄像头
+  const probedInitialCamIdRef = useRef(null);
   useEffect(() => {
-    if (!INITIAL_CAMERA || hasUserSelectedCameraRef.current) return;
-    const probeUrl = INITIAL_CAMERA.media?.feedUrl || INITIAL_CAMERA.media?.posterUrl;
+    if (!selectedCamera || hasUserSelectedCameraRef.current) return;
+    if (selectedCamera.id !== PREFERRED_INITIAL_CAMERA_ID) return;
+    if (probedInitialCamIdRef.current === selectedCamera.id) return;
+    probedInitialCamIdRef.current = selectedCamera.id;
+    const probeUrl = selectedCamera.media?.feedUrl || selectedCamera.media?.posterUrl;
     if (!probeUrl) return;
 
     let cancelled = false;
     const probeImg = new Image();
     probeImg.onerror = () => {
       if (!cancelled && !hasUserSelectedCameraRef.current) {
-        pickRandomAvailableLiveCamera(INITIAL_CAMERA);
+        pickRandomAvailableLiveCamera(selectedCamera);
       }
     };
     probeImg.src = `${probeUrl}${probeUrl.includes("?") ? "&" : "?"}_probe=${Date.now()}`;
@@ -459,7 +508,7 @@ export default function WorldLiveCams({
     return () => {
       cancelled = true;
     };
-  }, [pickRandomAvailableLiveCamera]);
+  }, [selectedCamera, pickRandomAvailableLiveCamera]);
 
   // 播放器层检测到流异常时的回调：若仍处于初始自动推荐阶段，则自动换一个可用动态探头
   const handleCameraStreamError = useCallback(
@@ -776,7 +825,7 @@ export default function WorldLiveCams({
           resetTrigger={resetTrigger}
           mapTheme={mapTheme}
           activeModuleTab={activeModuleTab}
-          flights={flightsData.all}
+          flights={displayedFlights}
           selectedFlight={selectedFlight}
           flightRouteData={flightRouteData}
           onSelectFlight={handleSelectFlight}
@@ -808,6 +857,8 @@ export default function WorldLiveCams({
             flight={selectedFlight}
             routeData={flightRouteData}
             isRouteLoading={flightRouteLoading}
+            isSnapshot={Boolean(flightsData.isSnapshot)}
+            dataTimestamp={flightsData.timestamp}
             onClose={() => setSelectedFlight(null)}
             onLocate={handleLocateFlight}
             onFitRoute={handleFitFlightRoute}

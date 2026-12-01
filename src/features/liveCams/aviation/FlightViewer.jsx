@@ -34,6 +34,8 @@ export default function FlightViewer({
   flight,
   routeData: propRouteData,
   isRouteLoading: propIsRouteLoading,
+  isSnapshot = false,
+  dataTimestamp = "",
   onClose,
   onLocate,
   onFitRoute,
@@ -345,7 +347,12 @@ export default function FlightViewer({
         <div className="livecam-flight-telemetry-section">
           <div className="livecam-flight-telemetry-title">
             <span>TELEMETRY MATRIX · 飞行遥测</span>
-            <span className="livecam-telemetry-live-tag">1090ES SYNC</span>
+            <span
+              className="livecam-telemetry-live-tag"
+              title={isSnapshot && dataTimestamp ? `当前显示离线快照 (${dataTimestamp})` : "实时 1090ES ADS-B 遥测"}
+            >
+              {isSnapshot ? "SNAPSHOT" : "1090ES SYNC"}
+            </span>
           </div>
           <div className="livecam-flight-telemetry-grid">
             {/* 高度 */}
@@ -398,7 +405,7 @@ export default function FlightViewer({
             <div className="livecam-flight-telemetry-cell">
               <div className="livecam-flight-telemetry-label">应答机 SQUAWK</div>
               <div className="livecam-flight-telemetry-val neutral">
-                {flight.squawk || "1200"}
+                {flight.squawk || "—"}
               </div>
               <div className="livecam-flight-telemetry-sub">
                 状态: {flight.grounded ? "地面停泊" : "在空巡航"}

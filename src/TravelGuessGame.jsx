@@ -29,6 +29,15 @@ import gameData from "./data/guessGameData.json";
 import initialLeaderboards from "./data/initialLeaderboards.json";
 import { supabase } from "./lib/supabase";
 
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // Calculate Great Circle Distance in KM using Haversine formula (precise with decimal precision)
 function calculateDistanceKm(lat1, lon1, lat2, lon2) {
   if (
@@ -37,7 +46,7 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
     !Number.isFinite(lat2) ||
     !Number.isFinite(lon2)
   ) {
-    return 0;
+    return Infinity;
   }
   const R = 6371; // Earth radius in km
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -48,7 +57,8 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
       Math.cos((lat2 * Math.PI) / 180) *
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const clampedA = Math.min(1, Math.max(0, a));
+  const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(Math.max(0, 1 - clampedA)));
   return R * c;
 }
 
@@ -333,99 +343,121 @@ function InteractivePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
   const containerRef = useRef(null);
   const [scale, setScale] = useState(1.0);
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
+  const scaleRef = useRef(1.0);
+  const translateRef = useRef({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const translateStartRef = useRef({ x: 0, y: 0 });
   const [isHdLoaded, setIsHdLoaded] = useState(false);
+  const [hdFailed, setHdFailed] = useState(false);
 
-  // Preload 4K HD photo in background
+  scaleRef.current = scale;
+  translateRef.current = translate;
+
+  const clampTranslate = useCallback((x, y, targetScale) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    const maxX = rect ? Math.max(0, (rect.width * (targetScale - 1)) / 2) : 1000;
+    const maxY = rect ? Math.max(0, (rect.height * (targetScale - 1)) / 2) : 1000;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+
+  // Preload 4K HD photo in background with stale-load cancellation
   useEffect(() => {
+    let cancelled = false;
     setIsHdLoaded(false);
+    setHdFailed(false);
     setScale(1.0);
     setTranslate({ x: 0, y: 0 });
 
-    if (!photoUrlHd) return;
+    if (!photoUrlHd) return undefined;
     const img = new Image();
+    img.onload = () => {
+      if (!cancelled) setIsHdLoaded(true);
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setIsHdLoaded(false);
+        setHdFailed(true);
+      }
+    };
     img.src = photoUrlHd;
-    img.onload = () => setIsHdLoaded(true);
+
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+    };
   }, [photoUrl, photoUrlHd]);
 
   // Non-passive wheel listener with center-relative anchor math
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container) return undefined;
 
     const onWheel = (e) => {
       e.preventDefault();
       const rect = container.getBoundingClientRect();
-      const centerX = rect.width / 2;
-      const centerY = rect.height / 2;
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-
-      // Cursor offset from center of viewport
-      const offsetX = mouseX - centerX;
-      const offsetY = mouseY - centerY;
-
+      const offsetX = e.clientX - rect.left - rect.width / 2;
+      const offsetY = e.clientY - rect.top - rect.height / 2;
       const zoomFactor = e.deltaY < 0 ? 1.18 : 0.85;
 
-      setScale((currentScale) => {
-        const nextScale = Math.min(6.0, Math.max(1.0, currentScale * zoomFactor));
-        if (nextScale <= 1.01) {
-          setTranslate({ x: 0, y: 0 });
-          return 1.0;
-        }
+      const currentScale = scaleRef.current;
+      const nextScale = Math.min(6.0, Math.max(1.0, currentScale * zoomFactor));
+      if (nextScale <= 1.01) {
+        scaleRef.current = 1.0;
+        translateRef.current = { x: 0, y: 0 };
+        setScale(1.0);
+        setTranslate({ x: 0, y: 0 });
+        return;
+      }
 
-        const deltaRatio = nextScale / currentScale - 1;
-
-        setTranslate((prevTranslate) => {
-          const nextX = prevTranslate.x - offsetX * deltaRatio;
-          const nextY = prevTranslate.y - offsetY * deltaRatio;
-
-          // Clamping bounds to prevent photo from leaving viewport
-          const maxTranslateX = Math.max(0, (rect.width * (nextScale - 1)) / 2);
-          const maxTranslateY = Math.max(0, (rect.height * (nextScale - 1)) / 2);
-
-          return {
-            x: Math.max(-maxTranslateX, Math.min(maxTranslateX, nextX)),
-            y: Math.max(-maxTranslateY, Math.min(maxTranslateY, nextY)),
-          };
-        });
-
-        return nextScale;
-      });
+      const deltaRatio = nextScale / currentScale - 1;
+      const prev = translateRef.current;
+      const clamped = clampTranslate(
+        prev.x - offsetX * deltaRatio,
+        prev.y - offsetY * deltaRatio,
+        nextScale
+      );
+      scaleRef.current = nextScale;
+      translateRef.current = clamped;
+      setScale(nextScale);
+      setTranslate(clamped);
     };
 
     container.addEventListener("wheel", onWheel, { passive: false });
     return () => {
       container.removeEventListener("wheel", onWheel);
     };
-  }, []);
+  }, [clampTranslate]);
 
-  // Drag to pan when zoomed
-  const handleMouseDown = (e) => {
-    if (scale <= 1.0 || e.button !== 0) return;
+  // Pointer drag to pan when zoomed (supports mouse & touch)
+  const handlePointerDown = (e) => {
+    if (scale <= 1.0 || (e.pointerType === "mouse" && e.button !== 0)) return;
     setIsDragging(true);
     dragStartRef.current = { x: e.clientX, y: e.clientY };
     translateStartRef.current = { ...translate };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch (_) {}
   };
 
-  const handleMouseMove = (e) => {
+  const handlePointerMove = (e) => {
     if (!isDragging || scale <= 1.0) return;
     const dx = e.clientX - dragStartRef.current.x;
     const dy = e.clientY - dragStartRef.current.y;
-    const rect = containerRef.current?.getBoundingClientRect();
-    const maxTranslateX = rect ? Math.max(0, (rect.width * (scale - 1)) / 2) : 1000;
-    const maxTranslateY = rect ? Math.max(0, (rect.height * (scale - 1)) / 2) : 1000;
-
-    setTranslate({
-      x: Math.max(-maxTranslateX, Math.min(maxTranslateX, translateStartRef.current.x + dx)),
-      y: Math.max(-maxTranslateY, Math.min(maxTranslateY, translateStartRef.current.y + dy)),
-    });
+    setTranslate(
+      clampTranslate(translateStartRef.current.x + dx, translateStartRef.current.y + dy, scale)
+    );
   };
 
-  const handleMouseUp = () => {
+  const handlePointerUp = (e) => {
     setIsDragging(false);
+    try {
+      if (e?.pointerId != null) e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch (_) {}
   };
 
   // Double click toggles between 1.0x and 2.5x
@@ -434,36 +466,30 @@ function InteractivePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
       setScale(1.0);
       setTranslate({ x: 0, y: 0 });
     } else {
-      const rect = containerRef.current.getBoundingClientRect();
-      const centerX = rect.width / 2;
-      const centerY = rect.height / 2;
-      const offsetX = e.clientX - rect.left - centerX;
-      const offsetY = e.clientY - rect.top - centerY;
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const offsetX = e.clientX - rect.left - rect.width / 2;
+      const offsetY = e.clientY - rect.top - rect.height / 2;
       const nextScale = 2.5;
       const deltaRatio = nextScale - 1.0;
 
-      const maxTranslateX = Math.max(0, (rect.width * (nextScale - 1)) / 2);
-      const maxTranslateY = Math.max(0, (rect.height * (nextScale - 1)) / 2);
-
       setScale(nextScale);
-      setTranslate({
-        x: Math.max(-maxTranslateX, Math.min(maxTranslateX, -offsetX * deltaRatio)),
-        y: Math.max(-maxTranslateY, Math.min(maxTranslateY, -offsetY * deltaRatio)),
-      });
+      setTranslate(clampTranslate(-offsetX * deltaRatio, -offsetY * deltaRatio, nextScale));
     }
   };
 
-  // Step zoom buttons
+  // Step zoom buttons with translate re-clamping
   const stepZoom = (direction) => {
-    setScale((current) => {
-      const factor = direction > 0 ? 1.4 : 0.72;
-      const next = Math.min(6.0, Math.max(1.0, current * factor));
-      if (next <= 1.01) {
-        setTranslate({ x: 0, y: 0 });
-        return 1.0;
-      }
-      return next;
-    });
+    const current = scaleRef.current;
+    const factor = direction > 0 ? 1.4 : 0.72;
+    const next = Math.min(6.0, Math.max(1.0, current * factor));
+    if (next <= 1.01) {
+      setScale(1.0);
+      setTranslate({ x: 0, y: 0 });
+      return;
+    }
+    setScale(next);
+    setTranslate((prev) => clampTranslate(prev.x, prev.y, next));
   };
 
   const resetZoom = () => {
@@ -473,7 +499,8 @@ function InteractivePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
 
   // Dynamic resolution selection:
   // If scale > 1.6 and HD image is loaded, use 2800px 4K HD photo; otherwise use standard 1440px photo
-  const activeSrc = isHdLoaded && scale > 1.6 ? photoUrlHd : photoUrl;
+  const useHd = isHdLoaded && !hdFailed && scale > 1.6 && Boolean(photoUrlHd);
+  const activeSrc = useHd ? photoUrlHd : photoUrl;
 
   return (
     <div
@@ -481,10 +508,11 @@ function InteractivePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
         isDragging ? "dragging" : ""
       }`}
       ref={containerRef}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
+      style={{ touchAction: scale > 1.0 ? "none" : "pan-y" }}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
       onDoubleClick={handleDoubleClick}
     >
       <div
@@ -495,14 +523,25 @@ function InteractivePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
           transition: isDragging ? "none" : "transform 0.15s cubic-bezier(0.2, 0, 0, 1)",
         }}
       >
-        <img src={activeSrc} alt={alt} className="game-photo-render" draggable={false} />
+        <img
+          src={activeSrc}
+          alt={alt}
+          className="game-photo-render"
+          draggable={false}
+          onError={(e) => {
+            if (useHd && photoUrl && e.currentTarget.src !== photoUrl) {
+              setHdFailed(true);
+              setIsHdLoaded(false);
+            }
+          }}
+        />
       </div>
 
       {/* Floating HUD Controls on Photo */}
       <div className="game-photo-hud">
         <div className="photo-hud-badge">
           <span>{Math.round(scale * 100)}%</span>
-          {scale > 1.6 && <span className="hd-tag">4K高清</span>}
+          {useHd && <span className="hd-tag">4K高清</span>}
         </div>
         <div className="photo-hud-buttons">
           <button type="button" onClick={() => stepZoom(1)} title="放大 (+)">
@@ -591,7 +630,7 @@ function createTargetPinIcon(cityName) {
             <circle cx="19" cy="19" r="5" fill="#059669" />
             <circle cx="19" cy="19" r="2" fill="#ffffff" />
           </svg>
-          <div class="needle-pin-label target">真实位置 · ${cityName || "实际拍摄地"}</div>
+          <div class="needle-pin-label target">真实位置 · ${escapeHtml(cityName || "实际拍摄地")}</div>
         </div>
         <div class="target-ground-ripple"></div>
         <div class="target-ground-ripple delayed"></div>
@@ -787,7 +826,7 @@ function checkAndInsertLeaderboard(category, newRecord) {
 // =========================================================================
 // Main TravelGuessGame Component - GeoGuessr Style Pin-Drop Gameplay
 // =========================================================================
-export default function TravelGuessGame({ mapPlaces, placeLookup, searchPlaces }) {
+export default function TravelGuessGame() {
   const [activeCategory, setActiveCategory] = useState("global");
   const [gameState, setGameState] = useState("idle"); // "idle" | "playing" | "finished"
 
@@ -829,20 +868,29 @@ export default function TravelGuessGame({ mapPlaces, placeLookup, searchPlaces }
   // Asynchronously synchronize leaderboards with Supabase cloud
   const syncWithCloud = useCallback(async () => {
     const cloudBoards = await fetchCloudLeaderboards();
-    if (cloudBoards) {
-      setLeaderboards((prev) => {
-        const merged = mergeAllBoards(prev, cloudBoards);
-        saveStoredLeaderboards(merged);
-        return merged;
-      });
+    if (!cloudBoards) return;
+
+    const cloudIdSet = new Set();
+    for (const cat of ["global", "domestic", "foreign"]) {
+      for (const item of cloudBoards[cat] || []) {
+        if (item?.id) cloudIdSet.add(item.id);
+      }
     }
 
-    // Back-sync any un-uploaded local records to Supabase
+    const localBeforeMerge = loadStoredLeaderboards();
+    setLeaderboards((prev) => {
+      const merged = mergeAllBoards(prev, cloudBoards);
+      saveStoredLeaderboards(merged);
+      return merged;
+    });
+
+    // Only back-sync local records not yet present in cloud (avoids 409 Conflict storms on every load)
     try {
-      const local = loadStoredLeaderboards();
       for (const cat of ["global", "domestic", "foreign"]) {
-        for (const item of local[cat] || []) {
-          uploadRecordToCloud(item);
+        for (const item of localBeforeMerge[cat] || []) {
+          if (item?.id && !cloudIdSet.has(item.id)) {
+            uploadRecordToCloud(item);
+          }
         }
       }
     } catch (e) {}
@@ -881,6 +929,16 @@ export default function TravelGuessGame({ mapPlaces, placeLookup, searchPlaces }
 
   const currentQuestion = roundQuestions[currentIndex] || null;
 
+  const getCategoryDefaultView = useCallback((category) => {
+    if (category === "domestic") {
+      return { center: [34.5, 108.5], zoom: 4 };
+    }
+    if (category === "foreign") {
+      return { center: [20.0, 50.0], zoom: 2 };
+    }
+    return { center: [28.0, 55.0], zoom: 2 };
+  }, []);
+
   // Start new game round
   const startNewGame = useCallback(
     (category = activeCategory) => {
@@ -893,24 +951,26 @@ export default function TravelGuessGame({ mapPlaces, placeLookup, searchPlaces }
       setScore(0);
       setNewRankAchieved(null);
       setGameState("playing");
+      if (revealLayerRef.current) {
+        revealLayerRef.current.clearLayers();
+      }
+      if (guessMarkerRef.current) {
+        guessMarkerRef.current.remove();
+        guessMarkerRef.current = null;
+      }
+      if (mapInstanceRef.current) {
+        const { center, zoom } = getCategoryDefaultView(category);
+        mapInstanceRef.current.setView(center, zoom, { animate: false });
+      }
     },
-    [activeCategory]
+    [activeCategory, getCategoryDefaultView]
   );
-
-  const getCategoryDefaultView = useCallback((category) => {
-    if (category === "domestic") {
-      return { center: [34.5, 108.5], zoom: 4 };
-    }
-    if (category === "foreign") {
-      return { center: [20.0, 50.0], zoom: 2 };
-    }
-    return { center: [28.0, 55.0], zoom: 2 };
-  }, []);
 
   // Initialize Leaflet Map once when entering "playing" state
   useEffect(() => {
-    if (gameState !== "playing" || !mapContainerRef.current) return;
+    if (gameState !== "playing" || !mapContainerRef.current) return undefined;
 
+    let initInvalidateTimer = null;
     if (!mapInstanceRef.current) {
       const { center, zoom } = getCategoryDefaultView(activeCategory);
       const map = L.map(mapContainerRef.current, {
@@ -960,12 +1020,15 @@ export default function TravelGuessGame({ mapPlaces, placeLookup, searchPlaces }
       mapInstanceRef.current = map;
 
       // Invalidate size once map element is confirmed rendered
-      setTimeout(() => {
-        map.invalidateSize();
+      initInvalidateTimer = setTimeout(() => {
+        if (mapInstanceRef.current === map) {
+          map.invalidateSize();
+        }
       }, 150);
     }
 
     return () => {
+      if (initInvalidateTimer) clearTimeout(initInvalidateTimer);
       if (mapInstanceRef.current) {
         mapInstanceRef.current.remove();
         mapInstanceRef.current = null;
@@ -1076,10 +1139,14 @@ export default function TravelGuessGame({ mapPlaces, placeLookup, searchPlaces }
       });
 
       // Ensure leaflet tiles stay properly clipped
-      setTimeout(() => {
-        map.invalidateSize();
+      const revealInvalidateTimer = setTimeout(() => {
+        if (mapInstanceRef.current === map) {
+          map.invalidateSize();
+        }
       }, 200);
+      return () => clearTimeout(revealInvalidateTimer);
     }
+    return undefined;
   }, [currentFeedback]);
 
   // Reset Map view

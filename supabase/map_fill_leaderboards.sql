@@ -30,21 +30,33 @@ create policy "public_read_map_fill"
   on public.map_fill_leaderboards for select
   using (true);
 
--- 策略 2：允许任意玩家在对局结束后自动上传新战绩（无需登录账号）
+-- 策略 2：允许任意玩家在对局结束后自动上传合法范围的新战绩（无需登录账号）
 drop policy if exists "public_insert_map_fill" on public.map_fill_leaderboards;
 create policy "public_insert_map_fill"
   on public.map_fill_leaderboards for insert
-  with check (true);
+  with check (
+    score >= 0
+    and score <= 500
+    and total > 0
+    and total <= 500
+    and score <= total
+    and elapsed_seconds >= 0
+    and length(trim(player_name)) between 1 and 40
+  );
 
--- 策略 3：允许更新已有战绩（支持 upsert 及跨设备对局记录合并）
+-- 策略 3：仅管理员可更新已有战绩
 drop policy if exists "public_update_map_fill" on public.map_fill_leaderboards;
-create policy "public_update_map_fill"
+drop policy if exists "editor_update_map_fill" on public.map_fill_leaderboards;
+create policy "editor_update_map_fill"
   on public.map_fill_leaderboards for update
-  using (true)
-  with check (true);
+  to authenticated
+  using (public.is_travelmap_editor())
+  with check (public.is_travelmap_editor());
 
--- 策略 4：允许删除记录（管理或清理测试数据）
+-- 策略 4：仅管理员可删除记录
 drop policy if exists "public_delete_map_fill" on public.map_fill_leaderboards;
-create policy "public_delete_map_fill"
+drop policy if exists "editor_delete_map_fill" on public.map_fill_leaderboards;
+create policy "editor_delete_map_fill"
   on public.map_fill_leaderboards for delete
-  using (true);
+  to authenticated
+  using (public.is_travelmap_editor());

@@ -62,6 +62,15 @@ function getFilteredQuestions(filter = "Tang") {
 const HUAWEI_MAP_TILE_URL =
   "https://maprastertile-drcn.dbankcdn.cn/display-service/v1/online-render/getTile/26.02.03.16/{z}/{x}/{y}/?language=zh&p=46&scale=2&mapType=ROADMAP&presetStyleId=standard&pattern=JPG&key=DAEDANitav6P7Q0lWzCzKkLErbrJG4kS1u%2FCpEe5ZyxW5u0nSkb40bJ%2BYAugRN03fhf0BszLS1rCrzAogRHDZkxaMrloaHPQGO6LNg==";
 
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // 大圆球面距离计算 (km)
 function calculateDistanceKm(lat1, lon1, lat2, lon2) {
   if (
@@ -70,7 +79,7 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
     !Number.isFinite(lat2) ||
     !Number.isFinite(lon2)
   ) {
-    return 0;
+    return Infinity;
   }
   const R = 6371; // 地球半径 (km)
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -81,7 +90,8 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
       Math.cos((lat2 * Math.PI) / 180) *
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const clampedA = Math.min(1, Math.max(0, a));
+  const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(Math.max(0, 1 - clampedA)));
   return Math.round(R * c * 10) / 10;
 }
 
@@ -208,7 +218,7 @@ function createOpponentPinIcon(oppName) {
             <circle cx="19" cy="19" r="8" fill="#ffffff" />
             <circle cx="19" cy="19" r="4.5" fill="#7c3aed" />
           </svg>
-          <div class="needle-pin-label opponent">${oppName || "对手插旗"}</div>
+          <div class="needle-pin-label opponent">${escapeHtml(oppName || "对手插旗")}</div>
         </div>
         <div class="needle-ground-shadow"></div>
       </div>
@@ -224,7 +234,7 @@ function createTargetPinIcon(cityName) {
     className: "battle-red-flag-icon-wrap",
     html: `
       <div class="battle-target-flag-container">
-        <div class="battle-flag-label target">真实位置 · ${cityName || "实际拍摄地"}</div>
+        <div class="battle-flag-label target">真实位置 · ${escapeHtml(cityName || "实际拍摄地")}</div>
         <svg class="battle-flag-svg" width="36" height="42" viewBox="0 0 36 42" fill="none" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <filter id="battle-flag-shadow" x="-20%" y="-10%" width="150%" height="140%">
@@ -383,93 +393,119 @@ function BattlePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
   const containerRef = useRef(null);
   const [scale, setScale] = useState(1.0);
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
+  const scaleRef = useRef(1.0);
+  const translateRef = useRef({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const translateStartRef = useRef({ x: 0, y: 0 });
   const [isHdLoaded, setIsHdLoaded] = useState(false);
+  const [hdFailed, setHdFailed] = useState(false);
 
-  // 预加载高清大图
+  scaleRef.current = scale;
+  translateRef.current = translate;
+
+  const clampTranslate = useCallback((x, y, targetScale) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    const maxX = rect ? Math.max(0, (rect.width * (targetScale - 1)) / 2) : 1000;
+    const maxY = rect ? Math.max(0, (rect.height * (targetScale - 1)) / 2) : 1000;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+
+  // 预加载高清大图（带过期取消与失败兜底）
   useEffect(() => {
+    let cancelled = false;
     setIsHdLoaded(false);
+    setHdFailed(false);
     setScale(1.0);
     setTranslate({ x: 0, y: 0 });
 
-    if (!photoUrlHd) return;
+    if (!photoUrlHd) return undefined;
     const img = new Image();
+    img.onload = () => {
+      if (!cancelled) setIsHdLoaded(true);
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setIsHdLoaded(false);
+        setHdFailed(true);
+      }
+    };
     img.src = photoUrlHd;
-    img.onload = () => setIsHdLoaded(true);
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+    };
   }, [photoUrl, photoUrlHd]);
 
   // 非被动 wheel 监听器，支持中心相对缩放
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container) return undefined;
 
     const onWheel = (e) => {
       e.preventDefault();
       const rect = container.getBoundingClientRect();
-      const centerX = rect.width / 2;
-      const centerY = rect.height / 2;
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-
-      const offsetX = mouseX - centerX;
-      const offsetY = mouseY - centerY;
+      const offsetX = e.clientX - rect.left - rect.width / 2;
+      const offsetY = e.clientY - rect.top - rect.height / 2;
       const zoomFactor = e.deltaY < 0 ? 1.18 : 0.85;
 
-      setScale((currentScale) => {
-        const nextScale = Math.min(6.0, Math.max(1.0, currentScale * zoomFactor));
-        if (nextScale <= 1.01) {
-          setTranslate({ x: 0, y: 0 });
-          return 1.0;
-        }
+      const currentScale = scaleRef.current;
+      const nextScale = Math.min(6.0, Math.max(1.0, currentScale * zoomFactor));
+      if (nextScale <= 1.01) {
+        scaleRef.current = 1.0;
+        translateRef.current = { x: 0, y: 0 };
+        setScale(1.0);
+        setTranslate({ x: 0, y: 0 });
+        return;
+      }
 
-        const deltaRatio = nextScale / currentScale - 1;
-        setTranslate((prevTranslate) => {
-          const nextX = prevTranslate.x - offsetX * deltaRatio;
-          const nextY = prevTranslate.y - offsetY * deltaRatio;
-          const maxTranslateX = Math.max(0, (rect.width * (nextScale - 1)) / 2);
-          const maxTranslateY = Math.max(0, (rect.height * (nextScale - 1)) / 2);
-
-          return {
-            x: Math.max(-maxTranslateX, Math.min(maxTranslateX, nextX)),
-            y: Math.max(-maxTranslateY, Math.min(maxTranslateY, nextY)),
-          };
-        });
-
-        return nextScale;
-      });
+      const deltaRatio = nextScale / currentScale - 1;
+      const prev = translateRef.current;
+      const clamped = clampTranslate(
+        prev.x - offsetX * deltaRatio,
+        prev.y - offsetY * deltaRatio,
+        nextScale
+      );
+      scaleRef.current = nextScale;
+      translateRef.current = clamped;
+      setScale(nextScale);
+      setTranslate(clamped);
     };
 
     container.addEventListener("wheel", onWheel, { passive: false });
     return () => {
       container.removeEventListener("wheel", onWheel);
     };
-  }, []);
+  }, [clampTranslate]);
 
-  const handleMouseDown = (e) => {
-    if (scale <= 1.0 || e.button !== 0) return;
+  const handlePointerDown = (e) => {
+    if (scale <= 1.0 || (e.pointerType === "mouse" && e.button !== 0)) return;
     setIsDragging(true);
     dragStartRef.current = { x: e.clientX, y: e.clientY };
     translateStartRef.current = { ...translate };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch (_) {}
   };
 
-  const handleMouseMove = (e) => {
+  const handlePointerMove = (e) => {
     if (!isDragging || scale <= 1.0) return;
     const dx = e.clientX - dragStartRef.current.x;
     const dy = e.clientY - dragStartRef.current.y;
-    const rect = containerRef.current?.getBoundingClientRect();
-    const maxTranslateX = rect ? Math.max(0, (rect.width * (scale - 1)) / 2) : 1000;
-    const maxTranslateY = rect ? Math.max(0, (rect.height * (scale - 1)) / 2) : 1000;
-
-    setTranslate({
-      x: Math.max(-maxTranslateX, Math.min(maxTranslateX, translateStartRef.current.x + dx)),
-      y: Math.max(-maxTranslateY, Math.min(maxTranslateY, translateStartRef.current.y + dy)),
-    });
+    setTranslate(
+      clampTranslate(translateStartRef.current.x + dx, translateStartRef.current.y + dy, scale)
+    );
   };
 
-  const handleMouseUp = () => {
+  const handlePointerUp = (e) => {
     setIsDragging(false);
+    try {
+      if (e?.pointerId != null) e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch (_) {}
   };
 
   const handleDoubleClick = (e) => {
@@ -477,35 +513,29 @@ function BattlePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
       setScale(1.0);
       setTranslate({ x: 0, y: 0 });
     } else {
-      const rect = containerRef.current.getBoundingClientRect();
-      const centerX = rect.width / 2;
-      const centerY = rect.height / 2;
-      const offsetX = e.clientX - rect.left - centerX;
-      const offsetY = e.clientY - rect.top - centerY;
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const offsetX = e.clientX - rect.left - rect.width / 2;
+      const offsetY = e.clientY - rect.top - rect.height / 2;
       const nextScale = 2.5;
       const deltaRatio = nextScale - 1.0;
 
-      const maxTranslateX = Math.max(0, (rect.width * (nextScale - 1)) / 2);
-      const maxTranslateY = Math.max(0, (rect.height * (nextScale - 1)) / 2);
-
       setScale(nextScale);
-      setTranslate({
-        x: Math.max(-maxTranslateX, Math.min(maxTranslateX, -offsetX * deltaRatio)),
-        y: Math.max(-maxTranslateY, Math.min(maxTranslateY, -offsetY * deltaRatio)),
-      });
+      setTranslate(clampTranslate(-offsetX * deltaRatio, -offsetY * deltaRatio, nextScale));
     }
   };
 
   const stepZoom = (direction) => {
-    setScale((current) => {
-      const factor = direction > 0 ? 1.4 : 0.72;
-      const next = Math.min(6.0, Math.max(1.0, current * factor));
-      if (next <= 1.01) {
-        setTranslate({ x: 0, y: 0 });
-        return 1.0;
-      }
-      return next;
-    });
+    const current = scaleRef.current;
+    const factor = direction > 0 ? 1.4 : 0.72;
+    const next = Math.min(6.0, Math.max(1.0, current * factor));
+    if (next <= 1.01) {
+      setScale(1.0);
+      setTranslate({ x: 0, y: 0 });
+      return;
+    }
+    setScale(next);
+    setTranslate((prev) => clampTranslate(prev.x, prev.y, next));
   };
 
   const resetZoom = () => {
@@ -513,7 +543,8 @@ function BattlePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
     setTranslate({ x: 0, y: 0 });
   };
 
-  const activeSrc = isHdLoaded && scale > 1.6 ? photoUrlHd || photoUrl : photoUrl;
+  const useHd = isHdLoaded && !hdFailed && scale > 1.6 && Boolean(photoUrlHd);
+  const activeSrc = useHd ? photoUrlHd : photoUrl;
 
   return (
     <div
@@ -521,12 +552,12 @@ function BattlePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
         isDragging ? "dragging" : ""
       }`}
       ref={containerRef}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
       onDoubleClick={handleDoubleClick}
-      style={{ width: "100%", height: "100%", position: "relative" }}
+      style={{ width: "100%", height: "100%", position: "relative", touchAction: scale > 1.0 ? "none" : "pan-y" }}
     >
       <div
         className="game-photo-transform-layer"
@@ -536,13 +567,24 @@ function BattlePhotoZoomer({ photoUrl, photoUrlHd, alt }) {
           transition: isDragging ? "none" : "transform 0.15s cubic-bezier(0.2, 0, 0, 1)",
         }}
       >
-        <img src={activeSrc} alt={alt} className="game-photo-render" draggable={false} />
+        <img
+          src={activeSrc}
+          alt={alt}
+          className="game-photo-render"
+          draggable={false}
+          onError={(e) => {
+            if (useHd && photoUrl && e.currentTarget.src !== photoUrl) {
+              setHdFailed(true);
+              setIsHdLoaded(false);
+            }
+          }}
+        />
       </div>
 
       <div className="game-photo-hud">
         <div className="photo-hud-badge">
           <span>{Math.round(scale * 100)}%</span>
-          {scale > 1.6 && <span className="hd-tag">4K高清</span>}
+          {useHd && <span className="hd-tag">4K高清</span>}
         </div>
         <div className="photo-hud-buttons">
           <button type="button" onClick={() => stepZoom(1)} title="放大 (+)">
@@ -632,21 +674,29 @@ class SoundFx {
 const sfx = new SoundFx();
 
 export default function TravelBattleGame({ onBackToExplore }) {
-  // 玩家基础信息
+  // 玩家基础信息 (带隐私模式存储异常兜底)
   const [playerId] = useState(() => {
-    let id = sessionStorage.getItem("travel_battle_player_id");
-    if (!id) {
-      id = "p_" + Math.random().toString(36).substring(2, 9);
-      sessionStorage.setItem("travel_battle_player_id", id);
+    try {
+      let id = sessionStorage.getItem("travel_battle_player_id");
+      if (!id) {
+        id = "p_" + Math.random().toString(36).substring(2, 9);
+        sessionStorage.setItem("travel_battle_player_id", id);
+      }
+      return id;
+    } catch {
+      return "p_" + Math.random().toString(36).substring(2, 9);
     }
-    return id;
   });
 
   const [playerName, setPlayerName] = useState(() => {
-    return (
-      localStorage.getItem("travel_battle_player_name") ||
-      "探险家-" + playerId.substring(2, 6).toUpperCase()
-    );
+    try {
+      return (
+        localStorage.getItem("travel_battle_player_name") ||
+        "探险家-" + playerId.substring(2, 6).toUpperCase()
+      );
+    } catch {
+      return "探险家-" + playerId.substring(2, 6).toUpperCase();
+    }
   });
 
   const [isMuted, setIsMuted] = useState(false);
@@ -835,13 +885,18 @@ export default function TravelBattleGame({ onBackToExplore }) {
     return () => clearTimeout(timer);
   }, [isImmersive, gameState]);
 
-  // 卸载清理通道与定时器
+  // 卸载清理通道、定时器与 Leaflet 地图实例
   useEffect(() => {
     return () => {
       if (channelRef.current) supabase.removeChannel(channelRef.current);
       if (lobbyChannelRef.current) supabase.removeChannel(lobbyChannelRef.current);
       if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
       if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+      if (mapInstanceRef.current) {
+        mapInstanceRef.current.remove();
+        mapInstanceRef.current = null;
+        markerGroupRef.current = null;
+      }
     };
   }, []);
 
@@ -850,11 +905,24 @@ export default function TravelBattleGame({ onBackToExplore }) {
     sfx.isMuted = isMuted;
   }, [isMuted]);
 
-  // 保存昵称
+  // 保存昵称（编辑过程中允许清空与输入空格，失焦时归整默认值）
   const handlePlayerNameChange = (nameStr) => {
-    const val = (nameStr || "").trim().substring(0, 12);
-    setPlayerName(val || "探险家");
-    localStorage.setItem("travel_battle_player_name", val || "探险家");
+    const val = String(nameStr ?? "").substring(0, 12);
+    setPlayerName(val);
+    const trimmed = val.trim();
+    if (trimmed) {
+      try {
+        localStorage.setItem("travel_battle_player_name", trimmed);
+      } catch (_) {}
+    }
+  };
+
+  const handlePlayerNameBlur = () => {
+    const trimmed = (playerName || "").trim().substring(0, 12) || "探险家";
+    if (trimmed !== playerName) setPlayerName(trimmed);
+    try {
+      localStorage.setItem("travel_battle_player_name", trimmed);
+    } catch (_) {}
   };
 
   const handleNameChange = (e) => {
@@ -892,10 +960,20 @@ export default function TravelBattleGame({ onBackToExplore }) {
     if (!mapContainerRef.current) return;
 
     if (!mapInstanceRef.current) {
-      // 视角定在欧洲中部 (Tang 精选欧洲题库)
+      // 按当前模式与区域初始化默认视角，避免始终锁定巴黎
+      const initCenter =
+        battleMediaModeRef.current === "streetview"
+          ? streetViewRegionRef.current === "domestic"
+            ? [35.8617, 104.1954]
+            : [25.0, 15.0]
+          : [48.8566, 2.3522];
+      const initZoom =
+        battleMediaModeRef.current === "streetview" && streetViewRegionRef.current !== "domestic"
+          ? 2
+          : 4;
       const map = L.map(mapContainerRef.current, {
-        center: [48.8566, 2.3522],
-        zoom: 4,
+        center: initCenter,
+        zoom: initZoom,
         minZoom: 2,
         maxZoom: 18,
         zoomControl: true,
@@ -932,11 +1010,12 @@ export default function TravelBattleGame({ onBackToExplore }) {
     }
 
     // 重新调整地图尺寸
-    setTimeout(() => {
+    const resizeTimer = setTimeout(() => {
       if (mapInstanceRef.current) {
         mapInstanceRef.current.invalidateSize();
       }
     }, 150);
+    return () => clearTimeout(resizeTimer);
   }, [gameState]);
 
   // ==========================================================================
@@ -949,13 +1028,25 @@ export default function TravelBattleGame({ onBackToExplore }) {
 
     markerGroup.clearLayers();
 
-    // 1. 游戏中阶段：显示自己当前的金色针式图钉 (与实景图寻一致)
+    // 1. 游戏中阶段：显示自己当前的金色针式图钉 (支持拖拽同步真实提交坐标)
     if (gameState === "PLAYING" && myPin) {
-      L.marker([myPin.lat, myPin.lng], {
+      const pinMarker = L.marker([myPin.lat, myPin.lng], {
         icon: createGuessPinIcon(),
         draggable: !myLocked,
         zIndexOffset: 1500,
       }).addTo(markerGroup);
+      if (!myLocked) {
+        pinMarker.on("dragend", (e) => {
+          if (myLockedRef.current || gameStateRef.current !== "PLAYING") return;
+          const pos = e.target.getLatLng();
+          const movedPin = {
+            lat: Math.round(pos.lat * 1e6) / 1e6,
+            lng: Math.round(pos.lng * 1e6) / 1e6,
+          };
+          myPinRef.current = movedPin;
+          setMyPin(movedPin);
+        });
+      }
     }
 
     // 2. 回合揭晓阶段：同时绘制 目标真实战旗、你的插旗、对手插旗、智能避让得分徽章与虚线
@@ -1051,8 +1142,13 @@ export default function TravelBattleGame({ onBackToExplore }) {
   // 回合完成判定与成绩揭晓 (彻底杜绝双方交卷后无法结算或取到旧闭包的 Bug)
   // ==========================================================================
   const triggerRoundReveal = useCallback((mySub, oppSub, roundIdx) => {
+    // 幂等保护：仅在 PLAYING 状态执行回合结算，防止重复广播导致双倍扣血与重复战绩
+    if (gameStateRef.current !== "PLAYING") return;
     // 停止 15s 紧急倒计时
-    if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
+    if (urgentTimerRef.current) {
+      clearTimeout(urgentTimerRef.current);
+      urgentTimerRef.current = null;
+    }
     setUrgentSeconds(null);
     setUrgentTriggeredBy(null);
 
@@ -1356,7 +1452,13 @@ export default function TravelBattleGame({ onBackToExplore }) {
   // 保持事件代理 Ref 在每次渲染时同步为最新引用 (彻底杜绝 Supabase 频道长期运行的闭包失效)
   handlersRef.current = {
     onPlayerLocked: (payload) => {
-      if (payload.playerId !== playerId) {
+      if (
+        payload.roundIndex !== undefined &&
+        payload.roundIndex !== currentRoundIndexRef.current
+      ) {
+        return;
+      }
+      if (payload.playerId !== playerId && gameStateRef.current === "PLAYING") {
         setOpponentLocked(true);
         if (!myLockedRef.current) {
           setUrgentSeconds(15);
@@ -1366,7 +1468,13 @@ export default function TravelBattleGame({ onBackToExplore }) {
       }
     },
     onRoundSubmit: (payload) => {
-      if (payload.playerId !== playerId) {
+      if (
+        payload.roundIndex !== undefined &&
+        payload.roundIndex !== currentRoundIndexRef.current
+      ) {
+        return;
+      }
+      if (payload.playerId !== playerId && gameStateRef.current === "PLAYING") {
         setOpponentLocked(true);
         roundSubmissionsRef.current[payload.playerId] = payload;
         checkRoundCompletion(
@@ -1383,6 +1491,11 @@ export default function TravelBattleGame({ onBackToExplore }) {
       advanceToRound(targetIdx);
     },
     onStartGame: (payload) => {
+      if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
+      if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+      setUrgentSeconds(null);
+      setUrgentTriggeredBy(null);
+      setAutoAdvanceSec(null);
       const qs = (payload.questions && payload.questions.length > 0)
         ? payload.questions
         : (payload.questionIds || [])
@@ -1419,6 +1532,11 @@ export default function TravelBattleGame({ onBackToExplore }) {
       sfx.playMatchFound();
     },
     onRematchStart: (payload) => {
+      if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
+      if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+      setUrgentSeconds(null);
+      setUrgentTriggeredBy(null);
+      setAutoAdvanceSec(null);
       const qs = (payload.questions && payload.questions.length > 0)
         ? payload.questions
         : (payload.questionIds || [])
@@ -1532,13 +1650,21 @@ export default function TravelBattleGame({ onBackToExplore }) {
           const oppLeft = leftPresences.some((p) => p.playerId !== playerId);
           if (oppLeft) {
             setOpponent(null);
-            setGameState((curState) => {
-              if (curState === "PLAYING" || curState === "ROUND_REVEAL") {
-                alert("⚠️ 对手已退出对局！你获得了本场对战的胜利。");
-                return "LOBBY";
+            if (gameStateRef.current === "PLAYING" || gameStateRef.current === "ROUND_REVEAL") {
+              if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
+              if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+              setUrgentSeconds(null);
+              setUrgentTriggeredBy(null);
+              setAutoAdvanceSec(null);
+              if (channelRef.current) {
+                supabase.removeChannel(channelRef.current);
+                channelRef.current = null;
               }
-              return curState;
-            });
+              updateGameState("LOBBY");
+              setTimeout(() => {
+                alert("⚠️ 对手已退出对局！你获得了本场对战的胜利。");
+              }, 0);
+            }
           }
         })
         .subscribe((status) => {
@@ -1567,8 +1693,10 @@ export default function TravelBattleGame({ onBackToExplore }) {
       config: { presence: { key: playerId } },
     });
 
+    let matchDispatched = false;
     lobby
-      .on("presence", { event: "sync" }, () => {
+      .on("presence", { event: "sync" }, async () => {
+        if (matchDispatched) return;
         const state = lobby.presenceState();
         const waitingPlayers = [];
         for (const key in state) {
@@ -1583,6 +1711,7 @@ export default function TravelBattleGame({ onBackToExplore }) {
           const p2 = waitingPlayers[1];
 
           if (playerId === p1.playerId) {
+            matchDispatched = true;
             const newRoomId = "duel_" + Math.random().toString(36).substring(2, 8);
             const qCount = matchModeRef.current === "HP" ? 30 : 10;
             const chosen = pickBattleQuestions(
@@ -1592,25 +1721,31 @@ export default function TravelBattleGame({ onBackToExplore }) {
             );
             const questionIds = chosen.map((q) => q.id);
 
-            lobby.send({
-              type: "broadcast",
-              event: "match_found",
-              payload: {
-                roomId: newRoomId,
-                hostId: p1.playerId,
-                hostName: p1.playerName,
-                guestId: p2.playerId,
-                guestName: p2.playerName,
-                questionIds,
-                questions: chosen,
-                matchMode: matchModeRef.current,
-                battleMediaMode: battleMediaModeRef.current,
-                movementAllowed: movementAllowedRef.current,
-              },
-            });
+            try {
+              await lobby.send({
+                type: "broadcast",
+                event: "match_found",
+                payload: {
+                  roomId: newRoomId,
+                  hostId: p1.playerId,
+                  hostName: p1.playerName,
+                  guestId: p2.playerId,
+                  guestName: p2.playerName,
+                  questionIds,
+                  questions: chosen,
+                  matchMode: matchModeRef.current,
+                  battleMediaMode: battleMediaModeRef.current,
+                  movementAllowed: movementAllowedRef.current,
+                },
+              });
+            } catch (err) {
+              console.warn("match_found broadcast notice:", err);
+            }
 
-            supabase.removeChannel(lobby);
-            lobbyChannelRef.current = null;
+            if (lobbyChannelRef.current === lobby) {
+              supabase.removeChannel(lobby);
+              lobbyChannelRef.current = null;
+            }
             setupRoomChannel(newRoomId, true, chosen, { id: p2.playerId, name: p2.playerName });
             updateGameState("PLAYING");
             handleResetMapView();
@@ -1747,6 +1882,11 @@ export default function TravelBattleGame({ onBackToExplore }) {
   // 申请再来一局
   const handleRematch = () => {
     if (channelRef.current) {
+      if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
+      if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+      setUrgentSeconds(null);
+      setUrgentTriggeredBy(null);
+      setAutoAdvanceSec(null);
       const qCount = matchModeRef.current === "HP" ? 30 : 10;
       const newQs = pickBattleQuestions(
         battleMediaModeRef.current,
@@ -1788,6 +1928,11 @@ export default function TravelBattleGame({ onBackToExplore }) {
   };
 
   const returnToLobby = () => {
+    if (urgentTimerRef.current) clearTimeout(urgentTimerRef.current);
+    if (autoAdvanceTimerRef.current) clearTimeout(autoAdvanceTimerRef.current);
+    setUrgentSeconds(null);
+    setUrgentTriggeredBy(null);
+    setAutoAdvanceSec(null);
     if (channelRef.current) {
       supabase.removeChannel(channelRef.current);
       channelRef.current = null;
@@ -2014,9 +2159,10 @@ export default function TravelBattleGame({ onBackToExplore }) {
                         type="text"
                         className="welcome-player-input"
                         placeholder="输入您的昵称 (默认: 探险家-XXXX)"
-                        maxLength={16}
+                        maxLength={12}
                         value={playerName}
                         onChange={(e) => handlePlayerNameChange(e.target.value)}
+                        onBlur={handlePlayerNameBlur}
                       />
                     </div>
                   </div>

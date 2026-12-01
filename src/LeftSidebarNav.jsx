@@ -278,8 +278,17 @@ export default function LeftSidebarNav({
       {/* 边缘微型指示标签 */}
       <div
         className="left-sidebar-peek-tab"
+        role="button"
+        tabIndex={0}
+        aria-label="展开快捷功能导航栏"
         title="鼠标滑入展开快捷导航"
         onClick={handleWrapperMouseEnter}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleWrapperMouseEnter();
+          }
+        }}
       >
         <span className="peek-tab-indicator-bar" />
         <span className="peek-tab-dot" />
@@ -320,7 +329,15 @@ export default function LeftSidebarNav({
                 {/* 一级功能标题行 */}
                 <div
                   className="nav-primary-row"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => handleItemClick(item.action)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleItemClick(item.action);
+                    }
+                  }}
                 >
                   <span
                     className="nav-primary-icon-box"

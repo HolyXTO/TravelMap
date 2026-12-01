@@ -30,6 +30,7 @@ const COUNTRY_PAGE_SIZE = 60;
 export default function SatelliteSidebar({
   catalog,
   isLoading,
+  rateLimitMessage = "",
   selectedCategory,
   onSelectCategory,
   searchQuery,
@@ -214,6 +215,28 @@ export default function SatelliteSidebar({
             })}
           </div>
         </div>
+
+        {/* 上游限流 / 轨道要素新鲜度提示 */}
+        {(rateLimitMessage || catalog?.statusLabel) && !isInitialLoading && (
+          <div
+            style={{
+              margin: "0 12px 8px",
+              padding: "6px 10px",
+              borderRadius: "8px",
+              fontSize: "11px",
+              lineHeight: 1.4,
+              background: rateLimitMessage
+                ? "rgba(245, 158, 11, 0.14)"
+                : "rgba(56, 189, 248, 0.10)",
+              border: rateLimitMessage
+                ? "1px solid rgba(245, 158, 11, 0.35)"
+                : "1px solid rgba(56, 189, 248, 0.22)",
+              color: "var(--livecam-text-muted)",
+            }}
+          >
+            {rateLimitMessage || `轨道来源：${catalog.statusLabel}`}
+          </div>
+        )}
 
         {/* 列表头部摘要栏：国家数、卫星总数与全部展开/收起 */}
         <div

@@ -9,6 +9,7 @@
  * - 显式状态机：`live` | `cached` | `stale` | `unavailable`
  */
 
+import { classifySatellite } from "../utils/satelliteClassification";
 import {
   inferSatelliteOwnerCode,
   getSatelliteOwnerGroupKey,
@@ -16,7 +17,7 @@ import {
 } from "../utils/satelliteOwners";
 
 const BASE_URL = import.meta.env.BASE_URL || "/";
-const API_BASE = (import.meta.env.VITE_SATELLITE_API_BASE || "").replace(/\/+$/, "");
+const API_BASE = (import.meta.env.VITE_SATELLITE_API_BASE || import.meta.env.VITE_API_BASE || "").replace(/\/+$/, "");
 const LOCAL_CACHE_KEY = "travelmap_sat_catalog_meta_v1";
 const STALE_EPOCH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_FETCH_THRESHOLD_MS = 48 * 60 * 60 * 1000;
@@ -64,11 +65,148 @@ const EMERGENCY_FALLBACK_CATALOG = {
   ],
 };
 
-function canUseBackendApi() {
-  if (API_BASE) return true;
+function isLocalBackendHost() {
   if (typeof window === "undefined") return false;
   const host = window.location.hostname;
   return host === "127.0.0.1" || host === "localhost";
+}
+
+function parseCsvLine(line) {
+  const result = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      result.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  result.push(cur);
+  return result;
+}
+
+/**
+ * 解析 Cloudflare Worker 透传的 CelesTrak GP CSV，并与静态快照中的国家/分组元信息融合，
+ * 既能获得当天最新轨道要素，又保留完整的 SATCAT 所属国家分组。
+ */
+function mergeLiveCsvWithSnapshot(csvText, snapshotRaw, fetchedAtHeader) {
+  const lines = String(csvText || "").trim().split(/\r?\n/);
+  if (lines.length < 200) return null;
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim());
+  const idxOf = (key) => headers.indexOf(key);
+  const iName = idxOf("OBJECT_NAME");
+  const iObjId = idxOf("OBJECT_ID");
+  const iEpoch = idxOf("EPOCH");
+  const iMm = idxOf("MEAN_MOTION");
+  const iEcc = idxOf("ECCENTRICITY");
+  const iInc = idxOf("INCLINATION");
+  const iRaan = idxOf("RA_OF_ASC_NODE");
+  const iArgp = idxOf("ARG_OF_PERICENTER");
+  const iMa = idxOf("MEAN_ANOMALY");
+  const iNorad = idxOf("NORAD_CAT_ID");
+  const iBstar = idxOf("BSTAR");
+  const iMmd = idxOf("MEAN_MOTION_DOT");
+  const iMmdd = idxOf("MEAN_MOTION_DDOT");
+  if (iName < 0 || iNorad < 0 || iEpoch < 0 || iMm < 0) return null;
+
+  // 从静态快照提取已有元数据（owner / category / groups），同时保留非 active 的补充目标
+  const snapMetaByNorad = new Map();
+  const extraSnapshotRows = [];
+  if (Array.isArray(snapshotRaw?.rows)) {
+    for (let i = 0; i < snapshotRaw.rows.length; i += 1) {
+      const r = snapshotRaw.rows[i];
+      if (!Array.isArray(r) || r.length < 13) continue;
+      const nid = String(r[0] || "").trim();
+      if (!nid) continue;
+      snapMetaByNorad.set(nid, r);
+    }
+  }
+
+  const seenLive = new Set();
+  const mergedRows = [];
+  let latestEpochMs = 0;
+  let latestEpochIso = null;
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    const cols = parseCsvLine(raw);
+    const noradId = String(cols[iNorad] || "").trim();
+    const name = String(cols[iName] || "").trim();
+    const epochStr = String(cols[iEpoch] || "").trim();
+    const meanMotion = String(cols[iMm] || "").trim();
+    if (!noradId || !name || !epochStr || !meanMotion || seenLive.has(noradId)) continue;
+    seenLive.add(noradId);
+
+    const epochIso = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(epochStr) ? epochStr : `${epochStr}Z`;
+    const epochMs = Date.parse(epochIso);
+    if (Number.isFinite(epochMs) && epochMs > latestEpochMs) {
+      latestEpochMs = epochMs;
+      latestEpochIso = epochIso;
+    }
+
+    const oldRow = snapMetaByNorad.get(noradId);
+    let category = oldRow?.[3] || "other";
+    let classificationSource = oldRow?.[4] || "celestrak:active";
+    let groups = Array.isArray(oldRow?.[5]) && oldRow[5].length > 0 ? oldRow[5] : ["active"];
+    const owner = oldRow?.[16] || inferSatelliteOwnerCode({ owner: "", name });
+
+    if (!oldRow) {
+      const cls = classifySatellite({ name, groups });
+      category = cls.category;
+      classificationSource = cls.classificationSource;
+    }
+
+    mergedRows.push([
+      noradId,
+      name,
+      String(cols[iObjId] || oldRow?.[2] || "").trim(),
+      category,
+      classificationSource,
+      groups,
+      epochStr,
+      meanMotion,
+      String(cols[iEcc] ?? "0").trim(),
+      String(cols[iInc] ?? "0").trim(),
+      String(cols[iRaan] ?? "0").trim(),
+      String(cols[iArgp] ?? "0").trim(),
+      String(cols[iMa] ?? "0").trim(),
+      String(cols[iBstar] ?? "0").trim(),
+      String(cols[iMmd] ?? "0").trim(),
+      String(cols[iMmdd] ?? "0").trim(),
+      owner,
+    ]);
+  }
+
+  if (mergedRows.length < 500) return null;
+
+  // 追加静态快照中其余目标（如高追踪轨道碎片等）保持完整规模
+  for (const [nid, oldRow] of snapMetaByNorad.entries()) {
+    if (!seenLive.has(nid)) {
+      extraSnapshotRows.push(oldRow);
+    }
+  }
+  const allRows = mergedRows.concat(extraSnapshotRows);
+  const fetchedAt = fetchedAtHeader || new Date().toISOString();
+
+  return {
+    source: "celestrak-gp-csv",
+    elementSetId: `celestrak-live-${fetchedAt.slice(0, 13)}-${allRows.length}`,
+    fetchedAt,
+    elementEpoch: latestEpochIso || fetchedAt,
+    rows: allRows,
+  };
 }
 
 export function computeCategoryCounts(satellites = []) {
@@ -252,9 +390,11 @@ export async function fetchSatelliteCatalog({ forceRefresh = false } = {}) {
     return memoryCatalog;
   }
 
-  // 1. 尝试本地开发中间件或外部配置的代理 API
-  if (canUseBackendApi()) {
-    const apiUrl = `${API_BASE}/api/satellites/catalog${forceRefresh ? "?refresh=1" : ""}`;
+  const snapshotUrl = `${BASE_URL}data/satellitesSnapshot.json`;
+
+  // 1a. 本地开发中间件 (/api/satellites/catalog)
+  if (isLocalBackendHost()) {
+    const apiUrl = `/api/satellites/catalog${forceRefresh ? "?refresh=1" : ""}`;
     try {
       const res = await fetch(apiUrl, { signal: AbortSignal.timeout(12000) });
       if (res.ok) {
@@ -282,10 +422,40 @@ export async function fetchSatelliteCatalog({ forceRefresh = false } = {}) {
     } catch {
       // 回退静态快照
     }
+  } else if (API_BASE) {
+    // 1b. GitHub Pages + Cloudflare Worker 实时 CelesTrak GP CSV 透传（与静态快照国家归属元信息融合）
+    try {
+      const [csvRes, snapRes] = await Promise.allSettled([
+        fetch(`${API_BASE}/api/raw/celestrak?group=active`, { signal: AbortSignal.timeout(16000) }),
+        fetch(snapshotUrl, { signal: AbortSignal.timeout(12000) }),
+      ]);
+      if (csvRes.status === "fulfilled" && csvRes.value.ok) {
+        const csvText = await csvRes.value.text();
+        const fetchedAtHeader = csvRes.value.headers.get("X-Proxy-Fetched-At") || new Date().toISOString();
+        const cacheHit = (csvRes.value.headers.get("X-Proxy-Cache") || "").startsWith("HIT");
+        let snapshotRaw = null;
+        if (snapRes.status === "fulfilled" && snapRes.value.ok) {
+          try {
+            snapshotRaw = await snapRes.value.json();
+          } catch {}
+        }
+        const merged = mergeLiveCsvWithSnapshot(csvText, snapshotRaw, fetchedAtHeader);
+        if (merged) {
+          const normalized = normalizeCatalogPayload(merged, {
+            source: "celestrak-gp-csv",
+            cacheHit,
+            apiReachable: true,
+          });
+          memoryCatalog = normalized;
+          return normalized;
+        }
+      }
+    } catch {
+      // 回退静态快照
+    }
   }
 
   // 2. 静态托管快照 (`public/data/satellitesSnapshot.json`)
-  const snapshotUrl = `${BASE_URL}data/satellitesSnapshot.json`;
   try {
     const res = await fetch(snapshotUrl, {
       cache: forceRefresh ? "reload" : "default",

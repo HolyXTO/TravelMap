@@ -132,10 +132,16 @@ export default function LiveCamsSidebar({
     });
   }, [cameras]);
 
-  // 2. 搜索关键词触发时，自动展开所有包含搜索结果的国家
+  // 2. 搜索关键词触发时自动展开匹配国家，清空搜索后自动折叠恢复整洁列表
+  const hadSearchRef = React.useRef(false);
   useEffect(() => {
-    if (searchQuery.trim()) {
+    const hasQuery = Boolean(searchQuery.trim());
+    if (hasQuery) {
+      hadSearchRef.current = true;
       setExpandedCountries(new Set(countryGroups.map((g) => g.country)));
+    } else if (hadSearchRef.current) {
+      hadSearchRef.current = false;
+      setExpandedCountries(new Set());
     }
   }, [searchQuery, countryGroups]);
 
@@ -415,7 +421,8 @@ export default function LiveCamsSidebar({
                                   referrerPolicy="no-referrer"
                                   loading="lazy"
                                   onError={(e) => {
-                                    e.target.src =
+                                    e.currentTarget.onerror = null;
+                                    e.currentTarget.src =
                                       "https://images.unsplash.com/photo-1519501025264-65ba15a82390?w=300";
                                   }}
                                 />

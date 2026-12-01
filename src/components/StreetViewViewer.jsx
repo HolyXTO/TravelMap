@@ -25,6 +25,7 @@ export default function StreetViewViewer({
 
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [currentBearing, setCurrentBearing] = useState(initialHeading);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -41,14 +42,16 @@ export default function StreetViewViewer({
   const cameraRef = useRef(null);
   const rendererRef = useRef(null);
   const meshRef = useRef(null);
+  const materialRef = useRef(null);
   const animFrameIdRef = useRef(null);
   const activeTextureRef = useRef(null);
 
   // 初始化 Three.js 360° 球面全景视口
   useEffect(() => {
     const mount = mountRef.current;
-    if (!mount) return;
+    if (!mount) return undefined;
 
+    let cancelled = false;
     setIsLoading(true);
     setLoadError(null);
     lonRef.current = initialHeading || 0;
@@ -65,11 +68,20 @@ export default function StreetViewViewer({
     const camera = new THREE.PerspectiveCamera(75, width / height, 1, 1100);
     cameraRef.current = camera;
 
-    // 3. 创建 WebGL 渲染器
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: "high-performance",
-    });
+    // 3. 创建 WebGL 渲染器 (捕获上下文不可用异常避免整树崩溃)
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: "high-performance",
+      });
+    } catch (err) {
+      console.error("Three.js WebGLRenderer init failed:", err);
+      setIsLoading(false);
+      setLoadError("当前浏览器 WebGL 上下文受限，无法加载 360° 全景街景");
+      if (onError) onError(err);
+      return undefined;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     rendererRef.current = renderer;
@@ -90,11 +102,16 @@ export default function StreetViewViewer({
     textureLoader.load(
       effectivePanoUrl,
       (texture) => {
+        if (cancelled) {
+          texture.dispose();
+          return;
+        }
         texture.colorSpace = THREE.SRGBColorSpace;
         texture.minFilter = THREE.LinearFilter;
         activeTextureRef.current = texture;
 
         const material = new THREE.MeshBasicMaterial({ map: texture });
+        materialRef.current = material;
         const mesh = new THREE.Mesh(geometry, material);
         meshRef.current = mesh;
         scene.add(mesh);
@@ -105,6 +122,7 @@ export default function StreetViewViewer({
       },
       undefined,
       (err) => {
+        if (cancelled) return;
         console.error("Three.js panorama load failed:", err);
         setIsLoading(false);
         setLoadError("全景街景图片读取超时或丢失");
@@ -115,6 +133,7 @@ export default function StreetViewViewer({
     // 6. 核心渲染帧循环
     const target = new THREE.Vector3();
     const animate = () => {
+      if (cancelled) return;
       animFrameIdRef.current = requestAnimationFrame(animate);
 
       // 将经纬度角转化为视点方向
@@ -131,6 +150,7 @@ export default function StreetViewViewer({
     animate();
 
     const updateCanvasSize = () => {
+      if (cancelled) return;
       if (mount && cameraRef.current && rendererRef.current) {
         const w = mount.clientWidth;
         const h = mount.clientHeight;
@@ -141,7 +161,7 @@ export default function StreetViewViewer({
         }
       }
     };
-    requestAnimationFrame(updateCanvasSize);
+    const initRafId = requestAnimationFrame(updateCanvasSize);
     const initialTimer = setTimeout(updateCanvasSize, 80);
 
     // 7. 响应尺寸自适应 (支持分屏拖拽实时缩放，使用 rAF 避免 ResizeObserver 帧循环警告)
@@ -149,6 +169,7 @@ export default function StreetViewViewer({
     const resizeObserver = new ResizeObserver((entries) => {
       if (resizeRafId) cancelAnimationFrame(resizeRafId);
       resizeRafId = requestAnimationFrame(() => {
+        if (cancelled) return;
         for (const entry of entries) {
           const { width: w, height: h } = entry.contentRect;
           if (w > 0 && h > 0 && cameraRef.current && rendererRef.current) {
@@ -161,28 +182,71 @@ export default function StreetViewViewer({
     });
     resizeObserver.observe(mount);
 
-    // 安全卸载清理
+    // 安全卸载清理 (防止 WebGL 上下文与 GPU 显存泄漏)
     return () => {
+      cancelled = true;
       clearTimeout(initialTimer);
+      cancelAnimationFrame(initRafId);
       if (animFrameIdRef.current) {
         cancelAnimationFrame(animFrameIdRef.current);
+        animFrameIdRef.current = null;
       }
       if (resizeRafId) {
         cancelAnimationFrame(resizeRafId);
       }
       resizeObserver.disconnect();
+      if (meshRef.current) {
+        scene.remove(meshRef.current);
+        meshRef.current = null;
+      }
+      if (materialRef.current) {
+        materialRef.current.dispose();
+        materialRef.current = null;
+      }
       if (activeTextureRef.current) {
         activeTextureRef.current.dispose();
+        activeTextureRef.current = null;
       }
       geometry.dispose();
       if (renderer) {
         renderer.dispose();
+        try {
+          renderer.forceContextLoss();
+        } catch (_) {}
       }
+      rendererRef.current = null;
+      cameraRef.current = null;
+      sceneRef.current = null;
       if (mount) {
         mount.innerHTML = "";
       }
     };
-  }, [panoUrl, initialHeading]);
+  }, [panoUrl, initialHeading, retryNonce]);
+
+  // 原生非被动 wheel 监听：避免控制台 passive listener preventDefault 报错
+  useEffect(() => {
+    const el = containerWrapperRef.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      e.preventDefault();
+      if (!cameraRef.current) return;
+      const currentFov = cameraRef.current.fov;
+      const nextFov = Math.max(25, Math.min(85, currentFov + e.deltaY * 0.05));
+      cameraRef.current.fov = nextFov;
+      cameraRef.current.updateProjectionMatrix();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // 同步浏览器 ESC 退出全屏后的图标状态
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(document.fullscreenElement === containerWrapperRef.current);
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
 
   // 鼠标 / 触控交互事件处理
   const handlePointerDown = (e) => {
@@ -214,16 +278,6 @@ export default function StreetViewViewer({
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch (_) {}
-  };
-
-  // 滚轮无级变焦 (FOV 范围 25° 极细微辨识 - 85° 广阔视角)
-  const handleWheel = (e) => {
-    e.preventDefault();
-    if (!cameraRef.current) return;
-    const currentFov = cameraRef.current.fov;
-    const nextFov = Math.max(25, Math.min(85, currentFov + e.deltaY * 0.05));
-    cameraRef.current.fov = nextFov;
-    cameraRef.current.updateProjectionMatrix();
   };
 
   // 视角复位到初始朝向
@@ -273,7 +327,6 @@ export default function StreetViewViewer({
     <div
       ref={containerWrapperRef}
       className={`streetview-master-wrapper ${className}`}
-      onWheel={handleWheel}
     >
       {/* Three.js WebGL 画布挂载层 */}
       <div
@@ -372,6 +425,7 @@ export default function StreetViewViewer({
               onClick={() => {
                 setLoadError(null);
                 setIsLoading(true);
+                setRetryNonce((n) => n + 1);
               }}
             >
               重新载入

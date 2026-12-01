@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import * as THREE from "three";
@@ -53,12 +53,13 @@ import countryGalleryImages from "./data/countryGallery";
 import provinceGalleryImages from "./data/provinceGallery";
 import { supabase } from "./lib/supabase";
 import { defaultTravelNotes } from "./data/defaultNotes";
-import TravelGuessGame from "./TravelGuessGame";
-import MapFillGame from "./MapFillGame";
-import TravelBattleGame from "./TravelBattleGame";
 import LeftSidebarNav from "./LeftSidebarNav";
-import QuestionBankStatsPopover from "./QuestionBankStatsPopover";
-import WorldLiveCams from "./features/liveCams/WorldLiveCams";
+
+const TravelGuessGame = lazy(() => import("./TravelGuessGame"));
+const MapFillGame = lazy(() => import("./MapFillGame"));
+const TravelBattleGame = lazy(() => import("./TravelBattleGame"));
+const QuestionBankStatsPopover = lazy(() => import("./QuestionBankStatsPopover"));
+const WorldLiveCams = lazy(() => import("./features/liveCams/WorldLiveCams"));
 
 
 const staticVisits = initialVisits.map((v) => {
@@ -385,9 +386,21 @@ function useNearViewport(rootMargin = "320px") {
       return undefined;
     }
 
+    const marginPx = parseInt(String(rootMargin), 10) || 320;
+    const isNearOrPassed = () => {
+      const rect = node.getBoundingClientRect();
+      return rect.top <= window.innerHeight + marginPx;
+    };
+
+    if (isNearOrPassed()) {
+      setIsNear(true);
+      return undefined;
+    }
+
     const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
+      (entries) => {
+        const latest = entries[entries.length - 1];
+        if (latest?.isIntersecting || isNearOrPassed()) {
           setIsNear(true);
           // 锁定为加载状态后，立即注销对该元素的观察，降低浏览器开销
           observer.unobserve(node);
@@ -401,6 +414,69 @@ function useNearViewport(rootMargin = "320px") {
   }, [rootMargin]);
 
   return [ref, isNear];
+}
+
+function useInViewport(rootMargin = "420px", topClipPx = 0) {
+  const ref = useRef(null);
+  const [isVisible, setIsVisible] = useState(true);
+
+  useEffect(() => {
+    const node = ref.current;
+    if (!node) return undefined;
+
+    const marginPx = parseInt(String(rootMargin), 10) || 0;
+    const minBottom = topClipPx > 0 ? topClipPx : -marginPx;
+    let rafId = 0;
+
+    const evaluateNow = () => {
+      rafId = 0;
+      const pageVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
+      if (!pageVisible) {
+        setIsVisible(false);
+        return;
+      }
+      const rect = node.getBoundingClientRect();
+      const inView = rect.height > 0 && rect.bottom >= minBottom && rect.top <= window.innerHeight + marginPx;
+      setIsVisible(inView);
+    };
+
+    const scheduleEvaluate = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(evaluateNow);
+    };
+
+    evaluateNow();
+
+    let observer = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          const latest = entries[entries.length - 1];
+          if (latest) {
+            const pageVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
+            const rect = latest.boundingClientRect;
+            const inView =
+              rect.height > 0 && rect.bottom >= minBottom && rect.top <= window.innerHeight + marginPx;
+            setIsVisible(Boolean(inView && pageVisible));
+          }
+        },
+        { root: null, rootMargin, threshold: 0 },
+      );
+      observer.observe(node);
+    }
+
+    window.addEventListener("scroll", scheduleEvaluate, { passive: true });
+    window.addEventListener("resize", scheduleEvaluate, { passive: true });
+    document.addEventListener("visibilitychange", evaluateNow);
+    return () => {
+      if (observer) observer.disconnect();
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", scheduleEvaluate);
+      window.removeEventListener("resize", scheduleEvaluate);
+      document.removeEventListener("visibilitychange", evaluateNow);
+    };
+  }, [rootMargin, topClipPx]);
+
+  return [ref, isVisible];
 }
 
 const MAP_THEMES = [
@@ -2575,7 +2651,11 @@ async function fetchAndModifyFont(fontFamilyName, aliasName, unicodeRange) {
   }
   
   try {
-    const res = await fetch(`https://fonts.googleapis.com/css2?family=${gfont}&display=swap`);
+    const fetchOpts =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? { signal: AbortSignal.timeout(10000) }
+        : undefined;
+    const res = await fetch(`https://fonts.googleapis.com/css2?family=${gfont}&display=swap`, fetchOpts);
     if (!res.ok) throw new Error("Fetch failed");
     const cssText = await res.text();
     let modifiedCss = cssText.replace(/font-family:\s*['"]?([^'"]+)['"]?;/g, `font-family: '${aliasName}';`);
@@ -2704,23 +2784,80 @@ function App() {
     });
   }, []);
   const [activeMapThemeId, setActiveMapThemeId] = useState(() => {
-    const saved = localStorage.getItem("travel_map_theme_id");
-    if (!saved || saved === "vintage" || saved === "copper" || saved === "ink" || saved === "coral") {
+    try {
+      const saved = localStorage.getItem("travel_map_theme_id");
+      if (!saved) return "nordic";
+      const mapped = LEGACY_THEME_ID_MAP[saved] || saved;
+      return MAP_THEMES.some((theme) => theme.id === mapped) ? mapped : "nordic";
+    } catch {
       return "nordic";
     }
-    return (saved && LEGACY_THEME_ID_MAP[saved]) || saved || "nordic";
   });
 
   useEffect(() => {
-    localStorage.setItem("travel_map_theme_id", activeMapThemeId);
+    try {
+      localStorage.setItem("travel_map_theme_id", activeMapThemeId);
+    } catch {}
   }, [activeMapThemeId]);
   const [mapTileSource, setMapTileSource] = useState(() => {
-    return localStorage.getItem("map_tile_source") || "direct"; // Default to "direct" (Esri) which works great in China without VPN
+    try {
+      return localStorage.getItem("map_tile_source") || "direct";
+    } catch {
+      return "direct";
+    }
   });
 
   useEffect(() => {
-    localStorage.setItem("map_tile_source", mapTileSource);
+    try {
+      localStorage.setItem("map_tile_source", mapTileSource);
+    } catch {}
   }, [mapTileSource]);
+
+  const topNavRef = useRef(null);
+  useEffect(() => {
+    const trackedIds = [
+      "map-section",
+      "country-gallery-section",
+      "province-gallery-section",
+      "overview-section",
+      "visual-journey-section",
+      "travel-notes-section",
+      "travel-ratings-section",
+      "travel-game-section",
+      "live-cams-section",
+    ];
+    let rafId = 0;
+    let lastActive = "";
+    const updateActive = () => {
+      rafId = 0;
+      const probeY = 160;
+      let current = "map-section";
+      for (const id of trackedIds) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= probeY) {
+          current = id;
+        }
+      }
+      if (current === lastActive) return;
+      lastActive = current;
+      const nav = topNavRef.current;
+      if (!nav) return;
+      nav.querySelectorAll("[data-nav-sections]").forEach((btn) => {
+        const sections = (btn.getAttribute("data-nav-sections") || "").split(",");
+        btn.classList.toggle("is-nav-active", sections.includes(current));
+      });
+    };
+    const onScroll = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(updateActive);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    updateActive();
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, []);
 
   const [activeGameTab, setActiveGameTab] = useState("guess");
   const hashScrollCleanupRef = useRef(null);
@@ -3087,17 +3224,24 @@ function App() {
       for (const v of needsRounding) {
         const rounded = Math.round(v.rating * 2) / 2;
         try {
-          await supabase
+          const { error } = await supabase
             .from("visits")
             .update({
               note: buildVisitNote({
                 dateDisplay: v.dateDisplay,
                 datePrecision: v.datePrecision,
                 rating: rounded,
+                comment: v.comment || "",
                 text: v.note || "",
+                visitDates: v.visitDates,
+                transportMode: v.transportMode,
+                updatedAt: v.updatedAt || new Date().toISOString(),
               }),
             })
             .eq("id", v.id);
+          if (error) {
+            console.error("Failed to round rating in DB:", error.message);
+          }
         } catch (e) {
           console.error("Failed to round rating in DB:", e);
         }
@@ -3457,6 +3601,42 @@ function App() {
       setJourneyVisualsLoaded(true);
     }
   }, [isJourneyVisualsNear]);
+
+  const [travelGameGateRef, isTravelGameNear] = useNearViewport("750px");
+  const [gamesLoaded, setGamesLoaded] = useState(() => {
+    try {
+      const h = (typeof window !== "undefined" ? window.location.hash : "").toLowerCase();
+      return ["#travel-game-section", "#game", "#guess", "#fill", "#battle"].includes(h);
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    if (isTravelGameNear) setGamesLoaded(true);
+  }, [isTravelGameNear]);
+
+  const [liveWorldGateRef, isLiveWorldNear] = useNearViewport("750px");
+  const [liveWorldLoaded, setLiveWorldLoaded] = useState(() => {
+    try {
+      const h = (typeof window !== "undefined" ? window.location.hash : "").toLowerCase();
+      return [
+        "#live-satellites",
+        "#satellites",
+        "#space",
+        "#live-flights",
+        "#live-aviation",
+        "#aviation",
+        "#live-cams",
+        "#live-cams-section",
+        "#cameras",
+      ].includes(h);
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    if (isLiveWorldNear) setLiveWorldLoaded(true);
+  }, [isLiveWorldNear]);
 
   function changeLevel(levelId) {
     setActiveLevel(levelId);
@@ -4015,6 +4195,12 @@ function App() {
     if (didTriggerLazyVisuals) {
       setJourneyVisualsLoaded(true);
     }
+    if (sectionId === "travel-game-section") {
+      setGamesLoaded(true);
+    }
+    if (sectionId === "live-cams-section") {
+      setLiveWorldLoaded(true);
+    }
 
     const offset = 102;
     let cancelled = false;
@@ -4157,12 +4343,23 @@ function App() {
             <p className="eyebrow">TravelMap X</p>
           </div>
         </div>
-        <nav className="prophet-nav" aria-label="页面导航">
-          <button onClick={() => scrollToPageSection("map-section")} type="button">
+        <nav className="prophet-nav" aria-label="页面导航" ref={topNavRef}>
+          <button
+            className="is-nav-active"
+            data-nav-sections="map-section"
+            onClick={() => scrollToPageSection("map-section")}
+            type="button"
+          >
             地图
           </button>
           <div className="prophet-dropdown-nav">
-            <button type="button">图鉴</button>
+            <button
+              data-nav-sections="country-gallery-section,province-gallery-section"
+              onClick={() => scrollToPageSection("country-gallery-section")}
+              type="button"
+            >
+              图鉴
+            </button>
             <div className="prophet-dropdown-menu">
               <button onClick={() => scrollToPageSection("country-gallery-section")} type="button">
                 国家图鉴
@@ -4172,11 +4369,19 @@ function App() {
               </button>
             </div>
           </div>
-          <button onClick={() => scrollToPageSection("overview-section")} type="button">
+          <button
+            data-nav-sections="overview-section"
+            onClick={() => scrollToPageSection("overview-section")}
+            type="button"
+          >
             统计数据
           </button>
           <div className="prophet-dropdown-nav">
-            <button onClick={() => scrollToPageSection("visual-journey-section")} type="button">
+            <button
+              data-nav-sections="visual-journey-section"
+              onClick={() => scrollToPageSection("visual-journey-section")}
+              type="button"
+            >
               足迹可视化
             </button>
             <div className="prophet-dropdown-menu">
@@ -4191,14 +4396,26 @@ function App() {
               </button>
             </div>
           </div>
-          <button onClick={() => scrollToPageSection("travel-notes-section")} type="button">
+          <button
+            data-nav-sections="travel-notes-section"
+            onClick={() => scrollToPageSection("travel-notes-section")}
+            type="button"
+          >
             旅行记录
           </button>
-          <button onClick={() => scrollToPageSection("travel-ratings-section")} type="button">
+          <button
+            data-nav-sections="travel-ratings-section"
+            onClick={() => scrollToPageSection("travel-ratings-section")}
+            type="button"
+          >
             评分
           </button>
           <div className="prophet-dropdown-nav">
-            <button onClick={() => scrollToPageSection("travel-game-section")} type="button">
+            <button
+              data-nav-sections="travel-game-section"
+              onClick={() => scrollToPageSection("travel-game-section")}
+              type="button"
+            >
               地图游戏
             </button>
             <div className="prophet-dropdown-menu">
@@ -4219,6 +4436,53 @@ function App() {
                 }}
               >
                 地图盲填
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveGameTab("battle");
+                  scrollToPageSection("travel-game-section");
+                }}
+              >
+                实时对战
+              </button>
+            </div>
+          </div>
+          <div className="prophet-dropdown-nav">
+            <button
+              data-nav-sections="live-cams-section"
+              onClick={() => scrollToPageSection("live-cams-section")}
+              type="button"
+            >
+              实时地球
+            </button>
+            <div className="prophet-dropdown-menu">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveLiveTab("cameras");
+                  scrollToPageSection("live-cams-section");
+                }}
+              >
+                全球实时摄像头
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveLiveTab("aviation");
+                  scrollToPageSection("live-cams-section");
+                }}
+              >
+                全球实时航班
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveLiveTab("satellites");
+                  scrollToPageSection("live-cams-section");
+                }}
+              >
+                全球实时卫星
               </button>
             </div>
           </div>
@@ -4632,13 +4896,16 @@ function App() {
         placeLookup={placeLookup}
       />
       {/* 小游戏区域（支持“中国地图盲填”与“旅行图寻”双模式切换） */}
-      <section className="travel-games-master-container" id="travel-game-section">
+      <section className="travel-games-master-container" id="travel-game-section" ref={travelGameGateRef}>
         <div style={{ display: "flex", justifyContent: "center", marginBottom: "16px" }}>
           <div className="travel-games-tab-switcher">
             <button
               type="button"
               className={`game-nav-tab-btn ${activeGameTab === "guess" ? "is-active" : ""}`}
-              onClick={() => setActiveGameTab("guess")}
+              onClick={() => {
+                setGamesLoaded(true);
+                setActiveGameTab("guess");
+              }}
             >
               <Compass size={16} />
               <span>实景图寻</span>
@@ -4646,7 +4913,10 @@ function App() {
             <button
               type="button"
               className={`game-nav-tab-btn ${activeGameTab === "fill" ? "is-active" : ""}`}
-              onClick={() => setActiveGameTab("fill")}
+              onClick={() => {
+                setGamesLoaded(true);
+                setActiveGameTab("fill");
+              }}
             >
               <MapIcon size={16} />
               <span>地图盲填</span>
@@ -4654,7 +4924,10 @@ function App() {
             <button
               type="button"
               className={`game-nav-tab-btn ${activeGameTab === "battle" ? "is-active" : ""}`}
-              onClick={() => setActiveGameTab("battle")}
+              onClick={() => {
+                setGamesLoaded(true);
+                setActiveGameTab("battle");
+              }}
             >
               <Swords size={16} />
               <span>实时对战</span>
@@ -4662,27 +4935,56 @@ function App() {
           </div>
         </div>
 
-        {activeGameTab === "fill" ? (
-          <MapFillGame />
-        ) : activeGameTab === "battle" ? (
-          <TravelBattleGame
-            onBackToExplore={() => setActiveGameTab("guess")}
-          />
+        {gamesLoaded ? (
+          <Suspense
+            fallback={
+              <div className="journey-visual-placeholder" style={{ minHeight: "360px" }}>
+                <span>正在按需加载地图游戏模块…</span>
+              </div>
+            }
+          >
+            {activeGameTab === "fill" ? (
+              <MapFillGame />
+            ) : activeGameTab === "battle" ? (
+              <TravelBattleGame
+                onBackToExplore={() => setActiveGameTab("guess")}
+              />
+            ) : (
+              <TravelGuessGame />
+            )}
+          </Suspense>
         ) : (
-          <TravelGuessGame
-            mapPlaces={mapPlaces}
-            placeLookup={placeLookup}
-            searchPlaces={searchPlaces}
-          />
+          <div className="journey-visual-placeholder" style={{ minHeight: "360px" }}>
+            <span>继续向下滚动或点击上方模式标签以加载地图游戏</span>
+          </div>
         )}
       </section>
 
       {/* 全球实时摄像头与航班 · Live World */}
-      <section id="live-cams-section" className="live-cams-section">
-        <WorldLiveCams
-          activeTab={activeLiveTab}
-          onTabChange={setActiveLiveTab}
-        />
+      <section id="live-cams-section" className="live-cams-section" ref={liveWorldGateRef}>
+        {liveWorldLoaded ? (
+          <Suspense
+            fallback={
+              <div className="journey-visual-placeholder" style={{ minHeight: "480px" }}>
+                <span>正在按需加载 LIVE WORLD 全球实时地球…</span>
+              </div>
+            }
+          >
+            <WorldLiveCams
+              activeTab={activeLiveTab}
+              onTabChange={setActiveLiveTab}
+            />
+          </Suspense>
+        ) : (
+          <div className="journey-visual-placeholder" style={{ minHeight: "480px" }}>
+            <div className="section-title overview-title journey-title">
+              <h2>
+                LIVE WORLD · <span className="major-title-en">全球实时地球</span>
+              </h2>
+            </div>
+            <span>继续向下滚动以加载全球实时摄像头、航班雷达与在轨卫星</span>
+          </div>
+        )}
       </section>
       {editingPlace && (
         <VisitEditDialog
@@ -6115,9 +6417,12 @@ function RoutePlanner({
   }, [profileId, searchPlaces, visits]);
 
   useEffect(() => {
-    if (preferredProfileId && profileId !== preferredProfileId) setProfileId(preferredProfileId);
-    if (!preferredProfileId && !profileId && profiles[0]) setProfileId(profiles[0].id);
-  }, [preferredProfileId, profileId, profiles]);
+    if (activeProfile && activeProfile !== "all" && preferredProfileId) {
+      setProfileId(preferredProfileId);
+    } else if (!profiles.some((profile) => profile.id === profileId) && profiles[0]) {
+      setProfileId(profiles[0].id);
+    }
+  }, [activeProfile, preferredProfileId, profiles]);
 
   useEffect(() => {
     resetForm();
@@ -6345,7 +6650,7 @@ function AceternityStyleGlobeV2({
   const [speedIndex, setSpeedIndex] = useState(2);
   const [resetTick, setResetTick] = useState(0);
   const [showAllCountries, setShowAllCountries] = useState(false);
-  const [cardRef, isVisualActive] = useNearViewport("420px");
+  const [cardRef, isVisualActive] = useInViewport("120px", 96);
   const speed = GLOBE_SPEEDS[speedIndex];
   const displayedCountryPoints = useMemo(() => {
     const source = showAllCountries ? allCountryPoints : countryPoints;
@@ -6466,7 +6771,7 @@ function AceternityStyleGlobe({
 }) {
   const [speedIndex, setSpeedIndex] = useState(2);
   const [resetTick, setResetTick] = useState(0);
-  const [cardRef, isVisualActive] = useNearViewport("420px");
+  const [cardRef, isVisualActive] = useInViewport("320px");
   const speed = GLOBE_SPEEDS[speedIndex];
 
   function changeSpeed(direction) {
@@ -6689,16 +6994,19 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
   const cameraRef = useRef(null);
   const controlsRef = useRef(null);
   const activeRef = useRef(active);
+  const speedRef = useRef(speed);
   const satelliteZoomRef = useRef(1.08);
+  const globeStateRef = useRef(null);
+  speedRef.current = speed;
 
   useEffect(() => {
     activeRef.current = active;
-    if (controlsRef.current) controlsRef.current.autoRotate = active;
+    if (active) {
+      globeStateRef.current?.wakeLoop();
+    } else {
+      globeStateRef.current?.pauseLoop();
+    }
   }, [active]);
-
-  useEffect(() => {
-    if (controlsRef.current) controlsRef.current.autoRotateSpeed = 2 * speed;
-  }, [speed]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -6707,11 +7015,14 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
     if (!mount || !camera || !controls) return;
     satelliteZoomRef.current = 1.08;
     mount.style.setProperty("--satellite-zoom", "1.08");
+    globeStateRef.current?.resetRotation();
     camera.position.set(0, 0, 7);
     controls.target.set(0, 0, 0);
     controls.update();
+    globeStateRef.current?.renderScene(true);
   }, [resetTick]);
 
+  // 1. WebGL 地球场景、贴图与交互控制器仅按 markerMode 初始化一次，切换国家点集时不销毁重建球体（彻底杜绝闪蓝球与视角重置）
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return undefined;
@@ -6738,8 +7049,7 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
     controls.enableZoom = false;
     controls.minDistance = 4.45;
     controls.maxDistance = 9.2;
-    controls.autoRotate = true;
-    controls.autoRotateSpeed = 2 * speed;
+    controls.autoRotate = false;
     controlsRef.current = controls;
     mount.style.setProperty("--satellite-zoom", satelliteZoomRef.current.toFixed(2));
 
@@ -6749,17 +7059,15 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
 
     let earthTexture = null;
     let bumpTexture = null;
-
-    const initialEarthTexture = textureLoader.load(`${basePath}textures/earth-dark.jpg`);
-    initialEarthTexture.colorSpace = THREE.SRGBColorSpace;
+    const textureRetryTimers = new Set();
 
     const globeRoot = new THREE.Group();
     globeRoot.rotation.y = THREE.MathUtils.degToRad(-110);
     scene.add(globeRoot);
 
     const earthMaterial = new THREE.MeshStandardMaterial({
-      map: initialEarthTexture,
-      roughness: 0.7,
+      color: new THREE.Color("#0f2440"),
+      roughness: 0.72,
       metalness: 0,
     });
 
@@ -6769,39 +7077,7 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
     );
     globeRoot.add(earth);
 
-    const loadTextureWithRetry = (url, type, maxRetries = 5, attempt = 0) => {
-      textureLoader.load(
-        url,
-        (loadedTexture) => {
-          if (type === "map") {
-            loadedTexture.colorSpace = THREE.SRGBColorSpace;
-            loadedTexture.anisotropy = 16;
-            earthTexture = loadedTexture;
-            earthMaterial.map = loadedTexture;
-            earthMaterial.needsUpdate = true;
-          } else if (type === "bump") {
-            loadedTexture.anisotropy = 8;
-            bumpTexture = loadedTexture;
-            earthMaterial.bumpMap = loadedTexture;
-            earthMaterial.bumpScale = 0.05;
-            earthMaterial.needsUpdate = true;
-          }
-        },
-        undefined,
-        (err) => {
-          console.warn(`Globe texture (${type}) load failed on attempt ${attempt + 1}:`, err);
-          if (attempt < maxRetries) {
-            setTimeout(() => {
-              const retryUrl = `${url.split("?")[0]}?retry=${attempt}-${Date.now()}`;
-              loadTextureWithRetry(retryUrl, type, maxRetries, attempt + 1);
-            }, 1500 * (attempt + 1));
-          }
-        }
-      );
-    };
-
-    loadTextureWithRetry(`${basePath}textures/earth-blue-marble.jpg`, "map");
-    loadTextureWithRetry(`${basePath}textures/earth-topology.png`, "bump");
+    let disposed = false;
 
     const atmosphere = new THREE.Mesh(
       new THREE.SphereGeometry(2.08, 96, 96),
@@ -6825,6 +7101,8 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
     scene.add(rimLight);
 
     const markerGroup = new THREE.Group();
+    globeRoot.add(markerGroup);
+
     const isFlagMode = markerMode === "flag";
     const pinHeadGeometry = new THREE.SphereGeometry(0.026, 18, 18);
     const pinStemGeometry = new THREE.CylinderGeometry(0.0032, 0.0032, 0.08, 8);
@@ -6840,77 +7118,130 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
       color: "#d6d3d1",
       shininess: 28,
     });
-    const flagTextures = [];
-    const flagMaterials = [];
-    const flagBadgeMaterials = [];
-    const flagSprites = [];
-    const localUp = new THREE.Vector3(0, 1, 0);
+
+    const flagTextureCache = new Map();
+    const flagSpritesRef = { current: [] };
+    const disposableMarkerMaterialsRef = { current: [] };
+
     const worldNormal = new THREE.Vector3();
     const worldSurface = new THREE.Vector3();
     const toCamera = new THREE.Vector3();
     const screenPosition = new THREE.Vector3();
-    let disposed = false;
-    points.forEach((point) => {
-      const normal = latLngToVector3(point.lat, point.lng, 1).normalize();
-      const pin = new THREE.Group();
-      pin.quaternion.setFromUnitVectors(localUp, normal);
-      pin.userData.normal = normal;
-      pin.userData.surfacePosition = normal.clone().multiplyScalar(2);
 
-      if (isFlagMode) {
-        const stem = new THREE.Mesh(flagStemGeometry, pinStemMaterial);
-        stem.position.set(0, 2.13, 0);
-        const badgeMaterial = new THREE.SpriteMaterial({
-          depthTest: false,
-          depthWrite: false,
-          map: flagBadgeTexture,
-          opacity: 0.82,
-          transparent: true,
-        });
-        flagBadgeMaterials.push(badgeMaterial);
-        const badge = new THREE.Sprite(badgeMaterial);
-        badge.position.set(0, 2.31, -0.006);
-        badge.scale.set(0.18, 0.18, 1);
-        badge.renderOrder = 20;
-        const flagMaterial = new THREE.SpriteMaterial({
-          depthTest: false,
-          depthWrite: false,
-          opacity: 0,
-          transparent: true,
-        });
-        flagMaterials.push(flagMaterial);
-        const sprite = new THREE.Sprite(flagMaterial);
-        sprite.position.set(0, 2.31, 0.012);
-        sprite.scale.set(0.18, 0.18, 1);
-        sprite.renderOrder = 30;
-        sprite.userData.label = point.name || point.country || point.id || "";
-        sprite.userData.pin = pin;
-        flagSprites.push(sprite);
-        loadTextureFromCandidates(textureLoader, point.flagIconUrls, (texture) => {
+    const hideTooltip = () => {
+      tooltip.classList.remove("visible");
+    };
+    const isPinFacingCamera = (pin) => {
+      if (!pin?.userData?.normal || !pin.userData.surfacePosition) return false;
+      worldNormal.copy(pin.userData.normal).applyQuaternion(globeRoot.quaternion);
+      worldSurface.copy(pin.userData.surfacePosition).applyQuaternion(globeRoot.quaternion);
+      toCamera.copy(camera.position).sub(worldSurface).normalize();
+      return worldNormal.dot(toCamera) > 0.08;
+    };
+
+    let frame = 0;
+    let lastFrameTime = 0;
+    let isDragging = false;
+    const onControlsStart = () => {
+      isDragging = true;
+    };
+    const onControlsEnd = () => {
+      isDragging = false;
+    };
+    controls.addEventListener("start", onControlsStart);
+    controls.addEventListener("end", onControlsEnd);
+
+    const renderScene = (force = false) => {
+      if (disposed) return;
+      // 当动画循环已在跑时，贴图/国旗异步加载无需额外同步 render，交由下一帧 rAF 统一绘制且绝不推进自转
+      if (!force && frame) return;
+      markerGroup.children.forEach((pin) => {
+        const visible = isPinFacingCamera(pin);
+        pin.visible = visible;
+        if (isFlagMode) {
+          pin.children.forEach((child) => {
+            if (child.isSprite) child.visible = visible;
+          });
+        }
+      });
+      renderer.render(scene, camera);
+    };
+
+    const pauseLoop = () => {
+      lastFrameTime = 0;
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
+    };
+    const animate = (nowMs) => {
+      frame = 0;
+      if (disposed || !activeRef.current) return;
+      const dt = lastFrameTime > 0 ? Math.min(Math.max((nowMs - lastFrameTime) * 0.001, 0), 0.05) : 0;
+      lastFrameTime = nowMs;
+      if (!isDragging && dt > 0 && speedRef.current > 0) {
+        // 按真实时间增量匀速推进地球自转（与鼠标移动、贴图加载、帧率波动、60Hz/120Hz/144Hz 刷新率彻底解耦）
+        globeRoot.rotation.y += ((Math.PI * 2) / 60) * (2 * speedRef.current) * dt;
+      }
+      // 仅用于用户手动拖拽后的平滑阻尼，同样做帧率归一化
+      controls.dampingFactor = dt > 0 ? 1 - Math.pow(1 - 0.05, dt * 60) : 0.05;
+      controls.update();
+      renderScene(true);
+      frame = window.requestAnimationFrame(animate);
+    };
+    const wakeLoop = () => {
+      if (disposed || !activeRef.current || frame) return;
+      lastFrameTime = 0;
+      frame = window.requestAnimationFrame(animate);
+    };
+
+    const loadTextureWithRetry = (url, type, maxRetries = 5, attempt = 0) => {
+      if (disposed) return;
+      textureLoader.load(
+        url,
+        (loadedTexture) => {
           if (disposed) {
-            texture.dispose();
+            loadedTexture.dispose();
             return;
           }
-          texture.colorSpace = THREE.SRGBColorSpace;
-          texture.anisotropy = 16;
-          flagTextures.push(texture);
-          flagMaterial.map = texture;
-          flagMaterial.opacity = 1;
-          flagMaterial.needsUpdate = true;
-          badgeMaterial.opacity = 0;
-          badgeMaterial.needsUpdate = true;
-        });
-        pin.add(stem, badge, sprite);
-      } else {
-        const stem = new THREE.Mesh(pinStemGeometry, pinStemMaterial);
-        stem.position.set(0, 2.05, 0);
-        const head = new THREE.Mesh(pinHeadGeometry, pinHeadMaterial);
-        head.position.set(0, 2.11, 0);
-        pin.add(stem, head);
-      }
-      markerGroup.add(pin);
-    });
-    globeRoot.add(markerGroup);
+          if (type === "map") {
+            loadedTexture.colorSpace = THREE.SRGBColorSpace;
+            loadedTexture.anisotropy = 16;
+            if (earthTexture) earthTexture.dispose();
+            earthTexture = loadedTexture;
+            earthMaterial.color.set("#ffffff");
+            earthMaterial.map = loadedTexture;
+            earthMaterial.needsUpdate = true;
+            renderScene();
+          } else if (type === "bump") {
+            loadedTexture.anisotropy = 8;
+            if (bumpTexture) bumpTexture.dispose();
+            bumpTexture = loadedTexture;
+            earthMaterial.bumpMap = loadedTexture;
+            earthMaterial.bumpScale = 0.05;
+            earthMaterial.needsUpdate = true;
+            renderScene();
+          }
+        },
+        undefined,
+        (err) => {
+          if (disposed) return;
+          console.warn(`Globe texture (${type}) load failed on attempt ${attempt + 1}:`, err);
+          if (attempt < maxRetries) {
+            const tid = window.setTimeout(() => {
+              textureRetryTimers.delete(tid);
+              if (disposed) return;
+              const retryUrl = `${url.split("?")[0]}?retry=${attempt}-${Date.now()}`;
+              loadTextureWithRetry(retryUrl, type, maxRetries, attempt + 1);
+            }, 1500 * (attempt + 1));
+            textureRetryTimers.add(tid);
+          }
+        }
+      );
+    };
+
+    loadTextureWithRetry(`${basePath}textures/earth-blue-marble.jpg`, "map");
+    loadTextureWithRetry(`${basePath}textures/earth-topology.png`, "bump");
 
     const handleWheel = (event) => {
       event.preventDefault();
@@ -6923,27 +7254,23 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
       mount.style.setProperty("--satellite-zoom", satelliteZoomRef.current.toFixed(2));
     };
     renderer.domElement.addEventListener("wheel", handleWheel, { passive: false });
-    const hideTooltip = () => {
-      tooltip.classList.remove("visible");
-    };
-    const isPinFacingCamera = (pin) => {
-      if (!pin?.userData?.normal || !pin.userData.surfacePosition) return false;
-      worldNormal.copy(pin.userData.normal).applyQuaternion(globeRoot.quaternion);
-      worldSurface.copy(pin.userData.surfacePosition).applyQuaternion(globeRoot.quaternion);
-      toCamera.copy(camera.position).sub(worldSurface).normalize();
-      return worldNormal.dot(toCamera) > 0.08;
-    };
-    const handlePointerMove = (event) => {
-      if (!isFlagMode || flagSprites.length === 0) return;
-      controls.update();
-      globeRoot.updateMatrixWorld(true);
-      camera.updateMatrixWorld(true);
+
+    let pointerMoveRafId = 0;
+    let latestPointerClientX = 0;
+    let latestPointerClientY = 0;
+    const runPointerHitTest = () => {
+      pointerMoveRafId = 0;
+      if (disposed) return;
+      const sprites = flagSpritesRef.current;
+      if (!isFlagMode || sprites.length === 0) return;
+      globeRoot.updateMatrixWorld();
+      camera.updateMatrixWorld();
       const rect = renderer.domElement.getBoundingClientRect();
-      const pointerX = event.clientX - rect.left;
-      const pointerY = event.clientY - rect.top;
+      const pointerX = latestPointerClientX - rect.left;
+      const pointerY = latestPointerClientY - rect.top;
       const hitRadius = 18 * satelliteZoomRef.current;
       let closest = null;
-      flagSprites.forEach((sprite) => {
+      sprites.forEach((sprite) => {
         const pin = sprite.userData.pin;
         if (
           !pin ||
@@ -6970,71 +7297,83 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
       }
       const mountRect = mount.getBoundingClientRect();
       tooltip.textContent = closest.sprite.userData.label;
-      tooltip.style.left = `${event.clientX - mountRect.left + 14}px`;
-      tooltip.style.top = `${event.clientY - mountRect.top + 14}px`;
+      tooltip.style.left = `${latestPointerClientX - mountRect.left + 14}px`;
+      tooltip.style.top = `${latestPointerClientY - mountRect.top + 14}px`;
       tooltip.classList.add("visible");
     };
-    renderer.domElement.addEventListener("pointermove", handlePointerMove);
-    renderer.domElement.addEventListener("pointerleave", hideTooltip);
+    const handlePointerMove = (event) => {
+      if (!isFlagMode || flagSpritesRef.current.length === 0) return;
+      latestPointerClientX = event.clientX;
+      latestPointerClientY = event.clientY;
+      if (!pointerMoveRafId) {
+        pointerMoveRafId = window.requestAnimationFrame(runPointerHitTest);
+      }
+    };
+    const handlePointerLeave = () => {
+      if (pointerMoveRafId) {
+        window.cancelAnimationFrame(pointerMoveRafId);
+        pointerMoveRafId = 0;
+      }
+      hideTooltip();
+    };
+    renderer.domElement.addEventListener("pointermove", handlePointerMove, { passive: true });
+    renderer.domElement.addEventListener("pointerleave", handlePointerLeave);
 
     let globeResizeRafId = null;
     const resizeObserver = new ResizeObserver(([entry]) => {
       if (globeResizeRafId) cancelAnimationFrame(globeResizeRafId);
       globeResizeRafId = requestAnimationFrame(() => {
+        if (disposed) return;
         const nextWidth = entry.contentRect.width || width;
         const nextHeight = entry.contentRect.height || nextWidth;
         camera.aspect = nextWidth / nextHeight;
         camera.updateProjectionMatrix();
         renderer.setSize(nextWidth, nextHeight);
+        renderScene(true);
       });
     });
     resizeObserver.observe(mount);
 
-    let frame = 0;
-    let idleTimer = 0;
-    const renderScene = () => {
-      controls.update();
-      markerGroup.children.forEach((pin) => {
-        const visible = isPinFacingCamera(pin);
-        pin.visible = visible;
-        if (isFlagMode) {
-          pin.children.forEach((child) => {
-            if (child.isSprite) child.visible = visible;
-          });
-        }
-      });
-      renderer.render(scene, camera);
+    globeStateRef.current = {
+      isFlagMode,
+      markerGroup,
+      textureLoader,
+      pinHeadGeometry,
+      pinStemGeometry,
+      flagStemGeometry,
+      pinHeadMaterial,
+      pinStemMaterial,
+      flagBadgeTexture,
+      flagTextureCache,
+      flagSpritesRef,
+      disposableMarkerMaterialsRef,
+      hideTooltip,
+      renderScene,
+      resetRotation: () => {
+        globeRoot.rotation.y = THREE.MathUtils.degToRad(-110);
+      },
+      wakeLoop,
+      pauseLoop,
+      isDisposed: () => disposed,
     };
-    const schedule = () => {
-      if (disposed) return;
-      if (activeRef.current) {
-        frame = window.requestAnimationFrame(animate);
-      } else {
-        idleTimer = window.setTimeout(animate, 500);
-      }
-    };
-    const animate = () => {
-      frame = 0;
-      idleTimer = 0;
-      if (activeRef.current) {
-        renderScene();
-      }
-      schedule();
-    };
-    renderScene();
-    schedule();
+
+    renderScene(true);
+    if (activeRef.current) wakeLoop();
 
     return () => {
       disposed = true;
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(idleTimer);
+      pauseLoop();
+      controls.removeEventListener("start", onControlsStart);
+      controls.removeEventListener("end", onControlsEnd);
+      globeStateRef.current = null;
       cameraRef.current = null;
       controlsRef.current = null;
+      if (pointerMoveRafId) window.cancelAnimationFrame(pointerMoveRafId);
       if (globeResizeRafId) window.cancelAnimationFrame(globeResizeRafId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("wheel", handleWheel);
       renderer.domElement.removeEventListener("pointermove", handlePointerMove);
-      renderer.domElement.removeEventListener("pointerleave", hideTooltip);
+      renderer.domElement.removeEventListener("pointerleave", handlePointerLeave);
       controls.dispose();
       earth.geometry.dispose();
       earth.material.dispose();
@@ -7046,14 +7385,144 @@ function SatellitePinGlobe({ active, ariaLabel = "真实纹理 3D 地球足迹",
       pinHeadMaterial.dispose();
       pinStemMaterial.dispose();
       flagBadgeTexture.dispose();
-      flagBadgeMaterials.forEach((material) => material.dispose());
-      flagTextures.forEach((texture) => texture.dispose());
-      flagMaterials.forEach((material) => material.dispose());
-      if (initialEarthTexture) initialEarthTexture.dispose();
+      disposableMarkerMaterialsRef.current.forEach((material) => material.dispose());
+      disposableMarkerMaterialsRef.current = [];
+      flagTextureCache.forEach((texture) => texture.dispose());
+      flagTextureCache.clear();
+      textureRetryTimers.forEach((tid) => window.clearTimeout(tid));
+      textureRetryTimers.clear();
       if (earthTexture) earthTexture.dispose();
       if (bumpTexture) bumpTexture.dispose();
       renderer.dispose();
       mount.replaceChildren();
+    };
+  }, [markerMode]);
+
+  // 2. 点集变化（如切换“显示全部国家 / 只看去过国家”）时仅热更新 markerGroup，球体贴图与旋转角度零中断零闪烁
+  useEffect(() => {
+    const state = globeStateRef.current;
+    if (!state || state.isDisposed()) return undefined;
+
+    let cancelled = false;
+    const {
+      isFlagMode,
+      markerGroup,
+      textureLoader,
+      pinHeadGeometry,
+      pinStemGeometry,
+      flagStemGeometry,
+      pinHeadMaterial,
+      pinStemMaterial,
+      flagBadgeTexture,
+      flagTextureCache,
+      flagSpritesRef,
+      disposableMarkerMaterialsRef,
+      hideTooltip,
+      renderScene,
+    } = state;
+
+    markerGroup.clear();
+    disposableMarkerMaterialsRef.current.forEach((material) => material.dispose());
+    disposableMarkerMaterialsRef.current = [];
+    flagSpritesRef.current = [];
+    hideTooltip();
+
+    const localUp = new THREE.Vector3(0, 1, 0);
+    const nextFlagSprites = [];
+    const nextMaterials = [];
+
+    points.forEach((point) => {
+      const normal = latLngToVector3(point.lat, point.lng, 1).normalize();
+      const pin = new THREE.Group();
+      pin.quaternion.setFromUnitVectors(localUp, normal);
+      pin.userData.normal = normal;
+      pin.userData.surfacePosition = normal.clone().multiplyScalar(2);
+
+      if (isFlagMode) {
+        const stem = new THREE.Mesh(flagStemGeometry, pinStemMaterial);
+        stem.position.set(0, 2.13, 0);
+        const cacheKey = (point.flagIconUrls || []).find(Boolean) || point.id || "";
+        const cachedTexture = cacheKey ? flagTextureCache.get(cacheKey) : null;
+
+        const badgeMaterial = new THREE.SpriteMaterial({
+          depthTest: false,
+          depthWrite: false,
+          map: flagBadgeTexture,
+          opacity: cachedTexture ? 0 : 0.82,
+          transparent: true,
+        });
+        nextMaterials.push(badgeMaterial);
+        const badge = new THREE.Sprite(badgeMaterial);
+        badge.position.set(0, 2.31, -0.006);
+        badge.scale.set(0.18, 0.18, 1);
+        badge.renderOrder = 20;
+
+        const flagMaterial = new THREE.SpriteMaterial({
+          depthTest: false,
+          depthWrite: false,
+          map: cachedTexture || null,
+          opacity: cachedTexture ? 1 : 0,
+          transparent: true,
+        });
+        nextMaterials.push(flagMaterial);
+        const sprite = new THREE.Sprite(flagMaterial);
+        sprite.position.set(0, 2.31, 0.012);
+        sprite.scale.set(0.18, 0.18, 1);
+        sprite.renderOrder = 30;
+        sprite.userData.label = point.name || point.country || point.id || "";
+        sprite.userData.pin = pin;
+        nextFlagSprites.push(sprite);
+
+        if (!cachedTexture) {
+          loadTextureFromCandidates(textureLoader, point.flagIconUrls, (texture) => {
+            if (state.isDisposed()) {
+              texture.dispose();
+              return;
+            }
+            texture.colorSpace = THREE.SRGBColorSpace;
+            texture.anisotropy = 16;
+            if (cacheKey) {
+              const existing = flagTextureCache.get(cacheKey);
+              if (existing && existing !== texture) {
+                texture.dispose();
+                if (!cancelled) {
+                  flagMaterial.map = existing;
+                  flagMaterial.opacity = 1;
+                  flagMaterial.needsUpdate = true;
+                  badgeMaterial.opacity = 0;
+                  badgeMaterial.needsUpdate = true;
+                  renderScene();
+                }
+                return;
+              }
+              flagTextureCache.set(cacheKey, texture);
+            }
+            if (cancelled) return;
+            flagMaterial.map = texture;
+            flagMaterial.opacity = 1;
+            flagMaterial.needsUpdate = true;
+            badgeMaterial.opacity = 0;
+            badgeMaterial.needsUpdate = true;
+            renderScene();
+          });
+        }
+        pin.add(stem, badge, sprite);
+      } else {
+        const stem = new THREE.Mesh(pinStemGeometry, pinStemMaterial);
+        stem.position.set(0, 2.05, 0);
+        const head = new THREE.Mesh(pinHeadGeometry, pinHeadMaterial);
+        head.position.set(0, 2.11, 0);
+        pin.add(stem, head);
+      }
+      markerGroup.add(pin);
+    });
+
+    flagSpritesRef.current = nextFlagSprites;
+    disposableMarkerMaterialsRef.current = nextMaterials;
+    renderScene();
+
+    return () => {
+      cancelled = true;
     };
   }, [markerMode, points]);
 
@@ -7166,19 +7635,124 @@ function projectAceternityFlatWorld(point) {
 function aceternityWorldRoutePath(start, end) {
   const a = projectAceternityFlatWorld(start);
   const b = projectAceternityFlatWorld(end);
-  const dx = Math.abs(b.x - a.x);
-  const distance = Math.hypot(b.x - a.x, b.y - a.y);
+  const bx = Math.abs(b.x - a.x) < 0.25 ? b.x + 0.35 : b.x;
+  const dx = Math.abs(bx - a.x);
+  const distance = Math.hypot(bx - a.x, b.y - a.y);
   const lift = Math.min(95, Math.max(28, distance * 0.19 + dx * 0.05));
-  const cx = (a.x + b.x) / 2;
+  const cx = (a.x + bx) / 2;
   const cy = Math.min(a.y, b.y) - lift;
-  return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+  return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${bx.toFixed(1)} ${b.y.toFixed(1)}`;
+}
+
+function evalCssEaseOut(t) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  // CSS ease-out cubic-bezier(0, 0, 0.58, 1) 牛顿迭代求解
+  let u = t;
+  for (let i = 0; i < 4; i += 1) {
+    const inv = 1 - u;
+    const x = 3 * inv * u * u * 0.58 + u * u * u;
+    const dx = 3 * 0.58 * u * (2 - 3 * u) + 3 * u * u;
+    if (Math.abs(dx) < 1e-6) break;
+    u = Math.max(0, Math.min(1, u - (x - t) / dx));
+  }
+  const inv = 1 - u;
+  return 3 * inv * u * u + u * u * u;
 }
 
 function AceternityStyleWorldMap({ arcs, points, worldDots }) {
-  const [cardRef, isVisualActive] = useNearViewport("420px");
+  const [cardRef, isVisualActive] = useInViewport("260px");
   const [view, setView] = useState({ scale: 1.12, x: -48, y: -24 });
-  const svgRef = useRef(null);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const canvasRef = useRef(null);
   const dragRef = useRef({ active: false, x: 0, y: 0 });
+
+  // 1. 预渲染静态点阵世界地图至高清离屏 Canvas（3300+ 点阵每帧仅一次 GPU 位图贴图，零 DOM/SVG 重排）
+  const staticDotsCanvas = useMemo(() => {
+    if (typeof document === "undefined" || worldDots.length === 0) return null;
+    const scale = 3;
+    const offscreen = document.createElement("canvas");
+    offscreen.width = 800 * scale;
+    offscreen.height = 400 * scale;
+    const ctx = offscreen.getContext("2d");
+    if (!ctx) return null;
+    ctx.scale(scale, scale);
+    ctx.fillStyle = "#a8adb7";
+    for (let i = 0; i < worldDots.length; i += 1) {
+      const p = projectAceternityFlatWorld(worldDots[i]);
+      let fade = 1;
+      if (p.y < 16) fade = 0.15 + (p.y / 16) * 0.85;
+      else if (p.y > 384) fade = 0.15 + ((400 - p.y) / 16) * 0.85;
+      ctx.globalAlpha = 0.82 * Math.max(0.15, Math.min(1, fade));
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 0.98, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    return offscreen;
+  }, [worldDots]);
+
+  // 2. 预渲染单个足迹点柔光贴图（精确还原 r=7, opacity=0.38, feGaussianBlur stdDeviation=2）
+  const glowSpriteCanvas = useMemo(() => {
+    if (typeof document === "undefined") return null;
+    const size = 64;
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext("2d");
+    if (!ctx) return null;
+    const half = size / 2;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0, "rgba(56, 189, 248, 0.38)");
+    grad.addColorStop(0.42, "rgba(56, 189, 248, 0.33)");
+    grad.addColorStop(0.62, "rgba(56, 189, 248, 0.18)");
+    grad.addColorStop(0.82, "rgba(56, 189, 248, 0.05)");
+    grad.addColorStop(1, "rgba(56, 189, 248, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(half, half, half, 0, Math.PI * 2);
+    ctx.fill();
+    return c;
+  }, []);
+
+  // 3. 预计算轨迹贝塞尔曲线几何与延迟相位
+  const preparedArcs = useMemo(
+    () =>
+      arcs.map((arc, index) => {
+        const a = projectAceternityFlatWorld(arc.start);
+        const b = projectAceternityFlatWorld(arc.end);
+        const bx = Math.abs(b.x - a.x) < 0.25 ? b.x + 0.35 : b.x;
+        const dx = Math.abs(bx - a.x);
+        const distance = Math.hypot(bx - a.x, b.y - a.y);
+        const lift = Math.min(95, Math.max(28, distance * 0.19 + dx * 0.05));
+        const cx = (a.x + bx) / 2;
+        const cy = Math.min(a.y, b.y) - lift;
+        return {
+          ax: a.x,
+          ay: a.y,
+          cx,
+          cy,
+          bx,
+          by: b.y,
+          delaySec: index * 0.055,
+        };
+      }),
+    [arcs],
+  );
+
+  // 4. 预计算城市足迹点坐标
+  const projectedPoints = useMemo(
+    () =>
+      points.slice(0, 170).map((point, index) => {
+        const projected = projectAceternityFlatWorld(point);
+        return {
+          x: projected.x,
+          y: projected.y,
+          pulse: index % 2 === 0,
+        };
+      }),
+    [points],
+  );
 
   function clampWorldView(next) {
     const scale = Math.max(1, Math.min(5, next.scale));
@@ -7204,30 +7778,34 @@ function AceternityStyleWorldMap({ arcs, points, worldDots }) {
     });
   }
 
-  function handleWorldWheel(event) {
-    event.preventDefault();
-    event.stopPropagation();
-    const rect = svgRef.current?.getBoundingClientRect();
-    const origin = rect
-      ? {
-          x: ((event.clientX - rect.left) / rect.width) * 800,
-          y: ((event.clientY - rect.top) / rect.height) * 400,
-        }
-      : { x: 400, y: 200 };
-    zoomWorldMap(view.scale * (event.deltaY < 0 ? 1.18 : 0.84), origin);
+  function clientToMapCoords(clientX, clientY) {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return { x: 400, y: 200, fitScale: 1 };
+    const fitScale = Math.min(rect.width / 800, rect.height / 400);
+    const ox = (rect.width - 800 * fitScale) / 2;
+    const oy = (rect.height - 400 * fitScale) / 2;
+    return {
+      x: (clientX - rect.left - ox) / fitScale,
+      y: (clientY - rect.top - oy) / fitScale,
+      fitScale,
+    };
   }
 
   useEffect(() => {
-    const svg = svgRef.current;
     const card = cardRef.current;
-    if (!svg && !card) return undefined;
-    card?.addEventListener("wheel", handleWorldWheel, { passive: false });
-    svg?.addEventListener("wheel", handleWorldWheel, { passive: false });
-    return () => {
-      card?.removeEventListener("wheel", handleWorldWheel);
-      svg?.removeEventListener("wheel", handleWorldWheel);
+    const canvas = canvasRef.current;
+    if (!card && !canvas) return undefined;
+    const onWheel = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const origin = clientToMapCoords(event.clientX, event.clientY);
+      zoomWorldMap(viewRef.current.scale * (event.deltaY < 0 ? 1.18 : 0.84), origin);
     };
-  }, [view.scale, view.x, view.y]);
+    card?.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      card?.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   function handleWorldPointerDown(event) {
     if (event.button !== 0) return;
@@ -7237,10 +7815,11 @@ function AceternityStyleWorldMap({ arcs, points, worldDots }) {
 
   function handleWorldPointerMove(event) {
     if (!dragRef.current.active) return;
-    const rect = svgRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const dx = ((event.clientX - dragRef.current.x) / rect.width) * 800;
-    const dy = ((event.clientY - dragRef.current.y) / rect.height) * 400;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    const fitScale = Math.min(rect.width / 800, rect.height / 400);
+    const dx = (event.clientX - dragRef.current.x) / fitScale;
+    const dy = (event.clientY - dragRef.current.y) / fitScale;
     dragRef.current = { active: true, x: event.clientX, y: event.clientY };
     setView((current) => clampWorldView({ ...current, x: current.x + dx, y: current.y + dy }));
   }
@@ -7249,6 +7828,169 @@ function AceternityStyleWorldMap({ arcs, points, worldDots }) {
     dragRef.current.active = false;
     event.currentTarget.releasePointerCapture?.(event.pointerId);
   }
+
+  // 5. 高帧率 Canvas 2D 渲染循环（零 DOM 布局、零样式重算，可视区满帧丝滑，离屏自动完全休眠）
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return undefined;
+
+    // 预生成每条弧线的渐变对象，避免 rAF 热循环每帧分配临时对象
+    const arcGradients = preparedArcs.map((arc) => {
+      const grad = ctx.createLinearGradient(arc.ax, arc.ay, arc.bx, arc.by);
+      grad.addColorStop(0, "rgba(255, 255, 255, 0)");
+      grad.addColorStop(0.08, "rgba(14, 165, 233, 0.96)");
+      grad.addColorStop(0.92, "rgba(14, 165, 233, 0.96)");
+      grad.addColorStop(1, "rgba(255, 255, 255, 0)");
+      return grad;
+    });
+
+    let cssW = 0;
+    let cssH = 0;
+    let dpr = 1;
+    let rafId = 0;
+    let disposed = false;
+
+    const resizeCanvas = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nextW = Math.max(1, Math.round(rect.width || 800));
+      const nextH = Math.max(1, Math.round(rect.height || 400));
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (nextW !== cssW || nextH !== cssH || nextDpr !== dpr) {
+        cssW = nextW;
+        cssH = nextH;
+        dpr = nextDpr;
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+    };
+
+    const drawFrame = (nowMs) => {
+      if (disposed) return;
+      if (cssW <= 0 || cssH <= 0) resizeCanvas();
+
+      const nowSec = nowMs * 0.001;
+      const curView = viewRef.current;
+      const fitScale = Math.min(cssW / 800, cssH / 400);
+      const ox = (cssW - 800 * fitScale) / 2;
+      const oy = (cssH - 400 * fitScale) / 2;
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      ctx.save();
+      ctx.translate(ox, oy);
+      ctx.scale(fitScale, fitScale);
+      ctx.translate(curView.x, curView.y);
+      ctx.scale(curView.scale, curView.scale);
+
+      // (a) 静态世界点阵（单次 GPU 贴图）
+      if (staticDotsCanvas) {
+        ctx.drawImage(staticDotsCanvas, 0, 0, 800, 400);
+      }
+
+      // (b) 96 条轨迹流动弧线（完全还原 4.2s ease-out、520 虚线描绘与两端淡出渐变）
+      ctx.lineCap = "round";
+      ctx.lineWidth = 1.35;
+      ctx.setLineDash([520, 520]);
+      const routeCycle = 4.2;
+      for (let i = 0; i < preparedArcs.length; i += 1) {
+        const arc = preparedArcs[i];
+        const phase = (((nowSec - arc.delaySec) % routeCycle) + routeCycle) % routeCycle;
+        const p = phase / routeCycle; // 0..1
+        if (p >= 0.82) continue;
+
+        let alpha = 0.95;
+        if (p < 0.2) {
+          alpha = 0.95 * evalCssEaseOut(p / 0.2);
+        } else if (p > 0.72) {
+          alpha = 0.95 * (1 - evalCssEaseOut((p - 0.72) / 0.1));
+        }
+        if (alpha <= 0.01) continue;
+
+        const dashProgress = evalCssEaseOut(p / 0.82);
+        ctx.lineDashOffset = 520 * (1 - dashProgress);
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = arcGradients[i];
+
+        ctx.beginPath();
+        ctx.moveTo(arc.ax, arc.ay);
+        ctx.quadraticCurveTo(arc.cx, arc.cy, arc.bx, arc.by);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // (c) 足迹城市光晕、实体蓝点与扩散波纹（1.45s ease-out）
+      const pulseCycle = 1.45;
+      const pulseT = evalCssEaseOut((nowSec % pulseCycle) / pulseCycle);
+      const pulseRadius = 3 + 7 * pulseT;
+      const pulseAlpha = 0.42 * (1 - pulseT);
+
+      if (glowSpriteCanvas) {
+        ctx.globalAlpha = 1;
+        for (let i = 0; i < projectedPoints.length; i += 1) {
+          const pt = projectedPoints[i];
+          ctx.drawImage(glowSpriteCanvas, pt.x - 12, pt.y - 12, 24, 24);
+        }
+      }
+
+      if (pulseAlpha > 0.01) {
+        ctx.fillStyle = "#0ea5e9";
+        ctx.globalAlpha = pulseAlpha;
+        ctx.beginPath();
+        for (let i = 0; i < projectedPoints.length; i += 1) {
+          const pt = projectedPoints[i];
+          if (!pt.pulse) continue;
+          ctx.moveTo(pt.x + pulseRadius, pt.y);
+          ctx.arc(pt.x, pt.y, pulseRadius, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+
+      ctx.fillStyle = "#0ea5e9";
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      for (let i = 0; i < projectedPoints.length; i += 1) {
+        const pt = projectedPoints[i];
+        ctx.moveTo(pt.x + 3, pt.y);
+        ctx.arc(pt.x, pt.y, 3, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      ctx.restore();
+    };
+
+    resizeCanvas();
+    const ro = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+          resizeCanvas();
+          if (!isVisualActive) drawFrame(performance.now());
+        })
+      : null;
+    ro?.observe(canvas);
+
+    if (!isVisualActive) {
+      drawFrame(performance.now());
+      return () => {
+        disposed = true;
+        ro?.disconnect();
+      };
+    }
+
+    const tick = (nowMs) => {
+      if (disposed) return;
+      drawFrame(nowMs);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      disposed = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [isVisualActive, staticDotsCanvas, glowSpriteCanvas, preparedArcs, projectedPoints]);
 
   return (
     <article
@@ -7268,78 +8010,16 @@ function AceternityStyleWorldMap({ arcs, points, worldDots }) {
           </button>
         </div>
       </div>
-      <svg
+      <canvas
+        aria-label="点阵世界地图轨迹"
         className="aceternity-world-map"
         onPointerCancel={handleWorldPointerUp}
         onPointerDown={handleWorldPointerDown}
         onPointerMove={handleWorldPointerMove}
         onPointerUp={handleWorldPointerUp}
-        ref={svgRef}
-        viewBox="0 0 800 400"
+        ref={canvasRef}
         role="img"
-        aria-label="点阵世界地图轨迹"
-      >
-        <defs>
-          <linearGradient id="aceternityRouteGradient" x1="0%" x2="100%" y1="0%" y2="0%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
-            <stop offset="8%" stopColor="#0ea5e9" stopOpacity="0.96" />
-            <stop offset="92%" stopColor="#0ea5e9" stopOpacity="0.96" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-          <linearGradient id="aceternityWorldFade" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.15" />
-            <stop offset="4%" stopColor="#ffffff" stopOpacity="1" />
-            <stop offset="96%" stopColor="#ffffff" stopOpacity="1" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0.15" />
-          </linearGradient>
-          <mask id="aceternityWorldMask">
-            <rect width="800" height="400" fill="url(#aceternityWorldFade)" />
-          </mask>
-          <filter id="aceternityMapGlow">
-            <feGaussianBlur stdDeviation="2" />
-          </filter>
-        </defs>
-        <rect width="800" height="400" rx="20" fill="#ffffff00" />
-        <g transform={`translate(${view.x.toFixed(2)} ${view.y.toFixed(2)}) scale(${view.scale.toFixed(3)})`}>
-          <g mask="url(#aceternityWorldMask)">
-            {worldDots.map((dot) => {
-              const projected = projectAceternityFlatWorld(dot);
-              return (
-                <circle
-                  cx={projected.x}
-                  cy={projected.y}
-                  fill="#a8adb7"
-                  key={dot.id}
-                  opacity="0.82"
-                  r="0.98"
-                />
-              );
-            })}
-          </g>
-          {arcs.map((arc, index) => (
-            <path
-              className="world-route-line"
-              d={aceternityWorldRoutePath(arc.start, arc.end)}
-              fill="none"
-              key={arc.id}
-              stroke="url(#aceternityRouteGradient)"
-              strokeLinecap="round"
-              strokeWidth="1.35"
-              style={{ animationDelay: `${index * 0.055}s` }}
-            />
-          ))}
-          {points.slice(0, 170).map((point, index) => {
-            const projected = projectAceternityFlatWorld(point);
-            return (
-              <g className="world-visit-point" key={point.id}>
-                <circle cx={projected.x} cy={projected.y} fill="#38bdf8" filter="url(#aceternityMapGlow)" opacity="0.38" r="7" />
-                <circle cx={projected.x} cy={projected.y} fill="#0ea5e9" r="3" />
-                {index % 2 === 0 && <circle className="world-map-pulse" cx={projected.x} cy={projected.y} fill="#0ea5e9" opacity="0.5" r="3" />}
-              </g>
-            );
-          })}
-        </g>
-      </svg>
+      />
     </article>
   );
 }
@@ -8091,26 +8771,31 @@ function QuickAddDock({
 
 function FlagIcon({ place }) {
   const iso = isoA2ForPlace(place);
+  const [stage, setStage] = useState(0);
+
+  useEffect(() => {
+    setStage(0);
+  }, [iso]);
+
   if (!iso || iso.length !== 2) {
     return <span className="flag fallback-flag">{place?.flag || "◇"}</span>;
   }
+  if (stage >= 2) {
+    return <span className="flag fallback-flag">{flagEmoji(iso)}</span>;
+  }
   const lowerIso = iso.toLowerCase();
+  const src =
+    stage === 0
+      ? `https://cdn.jsdelivr.net/gh/lipis/flag-icons/flags/4x3/${lowerIso}.svg`
+      : `https://flagcdn.com/w40/${lowerIso}.png`;
+
   return (
     <span className="flag">
       <img
         alt=""
         decoding="async"
-        onError={(event) => {
-          const img = event.currentTarget;
-          if (!img.dataset.retried) {
-            img.dataset.retried = "1";
-            img.src = `https://flagcdn.com/w40/${lowerIso}.png`;
-            return;
-          }
-          img.parentElement?.classList.add("fallback-flag");
-          img.replaceWith(document.createTextNode(flagEmoji(iso)));
-        }}
-        src={`https://cdn.jsdelivr.net/gh/lipis/flag-icons/flags/4x3/${lowerIso}.svg`}
+        onError={() => setStage((prev) => prev + 1)}
+        src={src}
       />
     </span>
   );
@@ -8729,6 +9414,7 @@ function MiniCountryMap({
           ? [country]
           : [];
     if (boundaryPlaces.length > 0) {
+      const permanentLabelSpecs = [];
       const boundaryLayer = L.geoJSON(
         {
           type: "FeatureCollection",
@@ -8744,11 +9430,7 @@ function MiniCountryMap({
               : feature.properties.localName || feature.properties.name;
             if (showLabels && shouldLabel) {
               if (!isCountryFeature) {
-                leafletLayer.bindTooltip(label, {
-                  className: "mini-map-label",
-                  direction: "center",
-                  permanent: true,
-                });
+                permanentLabelSpecs.push({ feature, leafletLayer, label });
               }
               return;
             }
@@ -8776,6 +9458,28 @@ function MiniCountryMap({
         },
       );
       boundaryLayer.addTo(layer);
+      // 使用固定锚点 Marker 渲染省/市常驻注记：与矢量底图共用同一套 GPU 缩放过渡，避免 Tooltip 逐个读取 offsetWidth 引起缩放滞后与错位
+      for (const { feature, leafletLayer, label } of permanentLabelSpecs) {
+        const [lon, lat] = feature?.properties?.center || [];
+        const latLng =
+          Number.isFinite(lon) && Number.isFinite(lat)
+            ? L.latLng(lat, lon)
+            : leafletLayer._map && typeof leafletLayer.getCenter === "function"
+              ? leafletLayer.getCenter()
+              : leafletLayer.getBounds?.()?.getCenter?.();
+        if (!latLng) continue;
+        L.marker(latLng, {
+          interactive: false,
+          keyboard: false,
+          pane: "tooltipPane",
+          icon: L.divIcon({
+            className: "mini-map-fixed-label mini-map-sub-label",
+            html: `<span>${escapeHtml(label)}</span>`,
+            iconAnchor: [0, 0],
+            iconSize: [0, 0],
+          }),
+        }).addTo(layer);
+      }
       if (country.id !== "CHN" && showLabels) {
         const feature = placeToFeature(country);
         const latLng = countryTooltipLatLng(feature);
@@ -10792,7 +11496,7 @@ function ProvinceGallery({ regionPlaces = [], filteredVisits = [], placeLookup }
 
 
 function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTileSource, setMapTileSource }) {
-  const canEdit = session ? isEditor : true;
+  const canEdit = Boolean(session && isEditor);
   const [notes, setNotes] = useState(() => {
     let deletedIds = [];
     try {
@@ -10822,7 +11526,7 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
   
   const saveCloudSettings = async (updatedDeletedIds, updatedOrder) => {
     try {
-      if (session) {
+      if (session && isEditor) {
         const dbRecord = {
           id: "settings_config",
           city: "__SETTINGS__",
@@ -11024,28 +11728,21 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
   };
 
   const handleCardDrop = (e, targetNoteId) => {
-    if (!session || draggedCardId === null || draggedCardId === targetNoteId) return;
+    if (!canEdit || draggedCardId === null || draggedCardId === targetNoteId) return;
     e.preventDefault();
-    let updatedList = [];
-    setNotes((prev) => {
-      const list = [...prev];
-      const draggedIndex = list.findIndex((n) => n.id === draggedCardId);
-      const targetIndex = list.findIndex((n) => n.id === targetNoteId);
-      if (draggedIndex > -1 && targetIndex > -1) {
-        const [moved] = list.splice(draggedIndex, 1);
-        list.splice(targetIndex, 0, moved);
-      }
-      updatedList = list;
+    const list = [...notes];
+    const draggedIndex = list.findIndex((n) => n.id === draggedCardId);
+    const targetIndex = list.findIndex((n) => n.id === targetNoteId);
+    if (draggedIndex > -1 && targetIndex > -1) {
+      const [moved] = list.splice(draggedIndex, 1);
+      list.splice(targetIndex, 0, moved);
+      setNotes(list);
+      const order = list.map((n) => n.id);
       try {
-        localStorage.setItem("travel_notes_order", JSON.stringify(list.map((n) => n.id)));
+        localStorage.setItem("travel_notes_order", JSON.stringify(order));
       } catch (err) {
         console.error(err);
       }
-      return list;
-    });
-
-    if (updatedList.length > 0) {
-      const order = updatedList.map((n) => n.id);
       let deletedIds = [];
       try {
         deletedIds = JSON.parse(localStorage.getItem("deleted_default_notes") || "[]");
@@ -11104,7 +11801,14 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
           }
 
           const dbNotes = data
-            .filter((row) => row.id !== "settings_config" && row.id !== "ratings_settings_config" && !row.id.endsWith("_config") && !(row.city || "").startsWith("__"))
+            .filter(
+              (row) =>
+                row.id !== "settings_config" &&
+                row.id !== "ratings_settings_config" &&
+                !String(row.id || "").startsWith("config_") &&
+                !String(row.id || "").endsWith("_config") &&
+                !(row.city || "").startsWith("__"),
+            )
             .map((row) => ({
               id: row.id,
               city: row.city,
@@ -11188,9 +11892,25 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
     }
   }, [expandedNoteId, notes, mapTileSource, setMapTileSource]);
 
+  // 清理非当前展开笔记的 Leaflet 实例（以及卸载时清理全部实例）
+  const destroyAllNoteMaps = useCallback((keepNoteId = null) => {
+    Object.keys(mapInstances.current).forEach((key) => {
+      if (keepNoteId && key === keepNoteId) return;
+      try {
+        mapInstances.current[key].remove();
+      } catch (e) {
+        console.error(e);
+      }
+      delete mapInstances.current[key];
+    });
+  }, []);
+
+  useEffect(() => () => destroyAllNoteMaps(null), [destroyAllNoteMaps]);
+
   // 反应式初始化/重绘地图
   useEffect(() => {
     if (expandedNoteId) {
+      destroyAllNoteMaps(expandedNoteId);
       const note = notes.find((n) => n.id === expandedNoteId);
       if (note) {
         const timer = setTimeout(() => {
@@ -11199,17 +11919,9 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
         return () => clearTimeout(timer);
       }
     } else {
-      // 收起时清理所有实例
-      Object.keys(mapInstances.current).forEach((key) => {
-        try {
-          mapInstances.current[key].remove();
-        } catch (e) {
-          console.error(e);
-        }
-      });
-      mapInstances.current = {};
+      destroyAllNoteMaps(null);
     }
-  }, [expandedNoteId, activeDayFilter, notes, mapTileSource]);
+  }, [expandedNoteId, activeDayFilter, notes, mapTileSource, destroyAllNoteMaps]);
 
   // 当展开卡片时，平滑滚动至其顶部
   useEffect(() => {
@@ -11277,7 +11989,12 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
       // 如果开启了天数过滤，且不属于这一天，则直接跳过该路线和地点的绘制
       if (dayFilter !== null && dayFilter !== dayNum) return;
 
-      const dayAddrs = addresses.filter((a) => (a.day || 1) === dayNum && a.coordinates && a.coordinates.lat && a.coordinates.lng);
+      const hasFiniteCoords = (a) =>
+        a?.coordinates &&
+        Number.isFinite(Number(a.coordinates.lat)) &&
+        Number.isFinite(Number(a.coordinates.lng)) &&
+        !(Number(a.coordinates.lat) === 0 && Number(a.coordinates.lng) === 0);
+      const dayAddrs = addresses.filter((a) => (a.day || 1) === dayNum && hasFiniteCoords(a));
       
       // 绘制连线
       if (dayAddrs.length >= 2) {
@@ -11311,7 +12028,7 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
         const coords = adjustCoords(addr.coordinates, mapTileSource);
         L.marker([coords.lat, coords.lng], { icon: customIcon })
           .addTo(map)
-          .bindPopup(`<strong style="font-family: var(--prophet-serif); font-size: 0.88rem;">Day ${dayNum} - 第 ${idx + 1} 站: ${addr.name}</strong>`);
+          .bindPopup(`<strong style="font-family: var(--prophet-serif); font-size: 0.88rem;">Day ${dayNum} - 第 ${idx + 1} 站: ${escapeHtml(addr.name || "")}</strong>`);
       });
     });
 
@@ -11328,7 +12045,13 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
       requestAnimationFrame(() => {
         const filterPoints = addresses.filter((a) => {
           const isDayMatch = dayFilter === null || (a.day || 1) === dayFilter;
-          return isDayMatch && a.coordinates && a.coordinates.lat && a.coordinates.lng;
+          return (
+            isDayMatch &&
+            a?.coordinates &&
+            Number.isFinite(Number(a.coordinates.lat)) &&
+            Number.isFinite(Number(a.coordinates.lng)) &&
+            !(Number(a.coordinates.lat) === 0 && Number(a.coordinates.lng) === 0)
+          );
         });
 
         if (filterPoints.length > 0) {
@@ -11368,7 +12091,7 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
               if (layer instanceof L.Marker) {
                 const latlng = layer.getLatLng();
                 if (Math.abs(latlng.lat - lat) < 0.0001 && Math.abs(latlng.lng - lng) < 0.0001) {
-                  layer.bindPopup(`<strong style="font-family: var(--prophet-serif); font-size: 0.88rem;">Day ${addr.day || 1} - ${addr.name}</strong>`).openPopup();
+                  layer.bindPopup(`<strong style="font-family: var(--prophet-serif); font-size: 0.88rem;">Day ${addr.day || 1} - ${escapeHtml(addr.name || "")}</strong>`).openPopup();
                 }
               }
             });
@@ -11399,7 +12122,14 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
       const map = mapInstances.current[noteId];
       const note = notes.find((n) => n.id === noteId);
       if (map && note) {
-        const dayAddrs = note.addresses.filter((a) => (a.day || 1) === dayNum && a.coordinates && a.coordinates.lat && a.coordinates.lng);
+        const dayAddrs = note.addresses.filter(
+          (a) =>
+            (a.day || 1) === dayNum &&
+            a?.coordinates &&
+            Number.isFinite(Number(a.coordinates.lat)) &&
+            Number.isFinite(Number(a.coordinates.lng)) &&
+            !(Number(a.coordinates.lat) === 0 && Number(a.coordinates.lng) === 0),
+        );
         if (dayAddrs.length > 0) {
           map.invalidateSize({ animate: false });
           requestAnimationFrame(() => {
@@ -11465,7 +12195,7 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
       // Try to delete it from Supabase as well in case it was modified and saved to the cloud,
       // but do not block or throw error if it fails (e.g. if not logged in or doesn't exist).
       try {
-        if (session) {
+        if (session && isEditor) {
           await supabase.from("travel_notes").delete().eq("id", id);
         }
       } catch (err) {
@@ -11686,8 +12416,10 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
   const renderTextWithLinks = (noteId, text, addresses) => {
     if (!text || !addresses || addresses.length === 0) return text;
     
-    // 按长度降序排序避免部分匹配冲突
-    const sorted = [...addresses].sort((a, b) => b.name.length - a.name.length);
+    // 过滤空名称并按长度降序排序，避免空正则或部分匹配冲突
+    const validAddrs = addresses.filter((a) => typeof a?.name === "string" && a.name.trim().length > 0);
+    if (validAddrs.length === 0) return text;
+    const sorted = [...validAddrs].sort((a, b) => b.name.length - a.name.length);
     const escapedNames = sorted.map((a) => a.name.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&"));
     const regex = new RegExp(`(${escapedNames.join("|")})`, "g");
     
@@ -11770,7 +12502,7 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
               id={`travel-note-card-${note.id}`}
               key={note.id}
               className={`travel-note-card ${isExpanded ? "expanded" : ""} ${draggedCardId === note.id ? "dragging" : ""} ${dragOverCardId === note.id ? "drag-over" : ""}`}
-              draggable={!!session && !isExpanded}
+              draggable={canEdit && !isExpanded}
               onDragStart={(e) => handleCardDragStart(e, note.id)}
               onDragOver={(e) => handleCardDragOver(e, note.id)}
               onDragLeave={handleCardDragLeave}
@@ -11842,7 +12574,13 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
                             pendingZoomAddress.current = null;
                             if (activeDayFilter === null) {
                               const map = mapInstances.current[note.id];
-                              const valid = note.addresses.filter((a) => a.coordinates && a.coordinates.lat && a.coordinates.lng);
+                              const valid = note.addresses.filter(
+                                (a) =>
+                                  a?.coordinates &&
+                                  Number.isFinite(Number(a.coordinates.lat)) &&
+                                  Number.isFinite(Number(a.coordinates.lng)) &&
+                                  !(Number(a.coordinates.lat) === 0 && Number(a.coordinates.lng) === 0),
+                              );
                               if (map && valid.length > 0) {
                                 map.invalidateSize({ animate: false });
                                 requestAnimationFrame(() => {
@@ -12053,11 +12791,15 @@ function TravelNotesSection({ isEditor, session, activeProfile, profiles, mapTil
         <Layers3 size={17} />
       </button>
 
-      {/* 图寻题库详细数据全景分布弹窗 */}
-      <QuestionBankStatsPopover
-        isOpen={isQuestionBankStatsOpen}
-        onClose={() => setIsQuestionBankStatsOpen(false)}
-      />
+      {/* 图寻题库详细数据全景分布弹窗（按需挂载，避免首屏加载 8MB 题库） */}
+      {isQuestionBankStatsOpen && (
+        <Suspense fallback={null}>
+          <QuestionBankStatsPopover
+            isOpen={isQuestionBankStatsOpen}
+            onClose={() => setIsQuestionBankStatsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* 默认行数弹窗 */}
       {isRowsSettingsOpen && (
@@ -12256,7 +12998,12 @@ function TravelRatingsSection({
   placeLookup,
 }) {
   const [ratingsConfig, setRatingsConfig] = useState(() => {
-    const saved = localStorage.getItem("travel_ratings_config");
+    let saved = null;
+    try {
+      saved = localStorage.getItem("travel_ratings_config");
+    } catch {
+      return { upgraded: [], merged: {} };
+    }
     if (!saved) return { upgraded: [], merged: {} };
     try {
       const parsed = JSON.parse(saved);
@@ -12295,8 +13042,12 @@ function TravelRatingsSection({
   const [slidingRatings, setSlidingRatings] = useState({});
   const [editingComments, setEditingComments] = useState({});
   const [customTieBreakers, setCustomTieBreakers] = useState(() => {
-    const saved = localStorage.getItem("travel_ratings_tiebreakers");
-    return saved ? JSON.parse(saved) : {};
+    try {
+      const saved = localStorage.getItem("travel_ratings_tiebreakers");
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
   });
   const [draggedRatingId, setDraggedRatingId] = useState(null);
   const [dragOverRatingId, setDragOverRatingId] = useState(null);
@@ -12313,7 +13064,7 @@ function TravelRatingsSection({
         localStorage.setItem("travel_ratings_tiebreakers", JSON.stringify(tieBreakersToSave));
       }
 
-      if (session) {
+      if (session && isEditor) {
         const dbRecord = {
           id: "ratings_settings_config",
           city: "__RATINGS_SETTINGS__",
@@ -12383,7 +13134,7 @@ function TravelRatingsSection({
           } catch (e) {
             console.error("Failed to parse cloud ratings settings:", e);
           }
-        } else if (session) {
+        } else if (session && isEditor) {
           if (localSavedConfig || localSavedTie) {
             const parsedConfig = localSavedConfig ? JSON.parse(localSavedConfig) : { upgraded: [], merged: {} };
             saveCloudRatingsSettings(parsedConfig, localTieBreakers);
@@ -13144,6 +13895,17 @@ function CoverImagePositioner({ src, position, onChange }) {
   const imgOffsetX = -((x / 100) * (rw - CROP_W));
   const imgOffsetY = -((y / 100) * (rh - CROP_H));
 
+  const activeListenersRef = useRef(null);
+  useEffect(() => {
+    return () => {
+      if (activeListenersRef.current) {
+        window.removeEventListener("mousemove", activeListenersRef.current.onMove);
+        window.removeEventListener("mouseup", activeListenersRef.current.onUp);
+        activeListenersRef.current = null;
+      }
+    };
+  }, []);
+
   const onMouseDown = (e) => {
     e.preventDefault();
     dragRef.current = { startX: e.clientX, startY: e.clientY, startPx: x, startPy: y };
@@ -13160,7 +13922,13 @@ function CoverImagePositioner({ src, position, onChange }) {
       dragRef.current = null;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      activeListenersRef.current = null;
     };
+    if (activeListenersRef.current) {
+      window.removeEventListener("mousemove", activeListenersRef.current.onMove);
+      window.removeEventListener("mouseup", activeListenersRef.current.onUp);
+    }
+    activeListenersRef.current = { onMove, onUp };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
@@ -13514,8 +14282,6 @@ function TravelNoteEditDialog({ note, onClose, onSave }) {
   // ── 初始化编辑器地图 ──────────────────────────────────────────
   useEffect(() => {
     if (!editMapRef.current || editMapInstance.current) return;
-    const L = window.L;
-    if (!L) return;
 
     const map = L.map(editMapRef.current, { center: [30, 110], zoom: 4, zoomControl: true });
 
@@ -13547,8 +14313,6 @@ function TravelNoteEditDialog({ note, onClose, onSave }) {
   useEffect(() => {
     const map = editMapInstance.current;
     if (!map) return;
-    const L = window.L;
-    if (!L) return;
 
     const isDomestic = isNoteDomestic(editingNote);
     const current = editTileRef.current;
@@ -13581,8 +14345,6 @@ function TravelNoteEditDialog({ note, onClose, onSave }) {
   useEffect(() => {
     const map = editMapInstance.current;
     if (!map) return;
-    const L = window.L;
-    if (!L) return;
 
     Object.values(editMarkersRef.current).forEach((m) => map.removeLayer(m));
     editMarkersRef.current = {};
@@ -13601,7 +14363,7 @@ function TravelNoteEditDialog({ note, onClose, onSave }) {
       });
 
       const marker = L.marker([lat, lng], { draggable: true, icon });
-      marker.bindTooltip(addr.name || `足迹点 #${idx + 1}`, { direction: "top", offset: [0, -14] });
+      marker.bindTooltip(escapeHtml(addr.name || `足迹点 #${idx + 1}`), { direction: "top", offset: [0, -14] });
       marker.on("dragend", (ev) => {
         const pos = ev.target.getLatLng();
         handleUpdateRef.current?.(idx, "coordinates", { lat: pos.lat, lng: pos.lng });

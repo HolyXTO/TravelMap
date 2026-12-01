@@ -260,7 +260,9 @@
   position: fixed;
   inset: 0;
   width: 100vw;
+  max-width: none;
   height: 100vh;
+  height: 100dvh;
   z-index: 99999;
   background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
   display: flex;
@@ -2597,5 +2599,64 @@
 @keyframes ko-glow {
   0% { transform: scale(0.96); box-shadow: 0 0 8px rgba(239, 68, 68, 0.4); }
   100% { transform: scale(1.04); box-shadow: 0 0 16px rgba(239, 68, 68, 0.8); }
+}
+
+/* 移动端实时对战 HUD、血条与回合揭晓卡片响应式适配 */
+@media (max-width: 768px) {
+  .battle-esports-hud {
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .combatant-hp-track {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .battle-master-wrapper.immersive-mode .battle-play-area {
+    height: auto;
+    min-height: calc(100dvh - 110px);
+    padding: 10px 10px 16px;
+  }
+
+  .battle-play-grid {
+    grid-template-columns: 1fr !important;
+    height: auto !important;
+  }
+
+  .battle-photo-container,
+  .battle-map-container {
+    min-height: 300px;
+  }
+
+  .battle-reveal-overlay-card {
+    flex-direction: column;
+    max-width: calc(100vw - 24px);
+    padding: 14px;
+    gap: 12px;
+  }
+
+  .reveal-left-col {
+    width: 100%;
+    min-width: 0;
+    border-right: none;
+    padding-right: 0;
+  }
+
+  .battle-lobby-setup-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .battle-lobby-rule-pills {
+    width: 100%;
+    justify-content: stretch;
+  }
+
+  .battle-lobby-rule-pill {
+    flex: 1;
+    justify-content: center;
+  }
 }
 
