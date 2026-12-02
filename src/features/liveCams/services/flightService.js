@@ -125,36 +125,54 @@ function classifyRawFlight(f) {
   };
 }
 
+function isCloudflareWorkersHost(apiBase) {
+  if (!apiBase) return false;
+  try {
+    return /\.workers\.dev$/i.test(new URL(apiBase).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 通过外部 Cloudflare Worker 透传端点拉取实时 OpenSky + adsb.lol/adsb.fi 原始数据并在浏览器端完成分类合并；
- * 若 OpenSky 机房匿名限流而军用实时源可用，则自动将实时军机与民航快照无缝融合，且缩短超时避免界面长时间转圈。
+ * 通过外部自建非大厂机房代理拉取 OpenSky + adsb.fi 原始实时航班并在浏览器端完成分类合并
  */
-async function fetchLiveFlightsViaWorker(apiBase, snapshotUrl) {
-  const [milRes, osRes, snapRes] = await Promise.allSettled([
+async function fetchLiveFlightsViaExternalProxy(apiBase) {
+  // 1. 若外部自建服务端直接提供聚合好的 /api/flights（如运行 tools/flightServerMiddleware.mjs）
+  try {
+    const aggRes = await fetch(`${apiBase}/api/flights`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (aggRes.ok) {
+      const data = await aggRes.json();
+      if (data && (data.total > 0 || (data.commercial_flights && data.commercial_flights.length > 0))) {
+        const payload = normalizeFlightsPayload(data, "live");
+        if (payload.total > 0) return payload;
+      }
+    }
+  } catch {}
+
+  // 2. 否则尝试透传端点 /api/raw/opensky + /api/raw/adsbfi-mil
+  const [milRes, osRes] = await Promise.allSettled([
     fetch(`${apiBase}/api/raw/adsbfi-mil`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(9500),
+      signal: AbortSignal.timeout(8500),
     }),
     fetch(`${apiBase}/api/raw/opensky`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(9500),
-    }),
-    fetch(snapshotUrl, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(12000),
     }),
   ]);
 
   const seenHex = new Set();
   const allRaw = [];
   let hasOpenSkyLive = false;
-  let hasMilLive = false;
 
   if (milRes.status === "fulfilled" && milRes.value.ok) {
     try {
       const data = await milRes.value.json();
-      if (Array.isArray(data?.ac) && data.ac.length > 0) {
-        hasMilLive = true;
+      if (Array.isArray(data?.ac)) {
         for (const item of data.ac) {
           const hex = (item.hex || "").toLowerCase().trim();
           if (hex && !seenHex.has(hex)) {
@@ -194,83 +212,38 @@ async function fetchLiveFlightsViaWorker(apiBase, snapshotUrl) {
     } catch {}
   }
 
-  let snapshotData = null;
-  if (snapRes.status === "fulfilled" && snapRes.value.ok) {
-    try {
-      snapshotData = await snapRes.value.json();
-    } catch {}
-  }
+  if (!hasOpenSkyLive || allRaw.length < 200) return null;
 
-  // 情况 A：OpenSky 全量实时成功 → 返回 100% 实时全球航班
-  if (hasOpenSkyLive && allRaw.length >= 200) {
-    const commercial = [];
-    const privateFl = [];
-    const jets = [];
-    const military = [];
-    for (const raw of allRaw) {
-      const f = classifyRawFlight(raw);
-      if (!f) continue;
-      if (f.category === "military") military.push(f);
-      else if (f.category === "jet") jets.push(f);
-      else if (f.category === "private") privateFl.push(f);
-      else commercial.push(f);
-    }
-    if (commercial.length > 0) {
-      return normalizeFlightsPayload(
-        {
-          commercial_flights: commercial,
-          private_flights: privateFl,
-          private_jets: jets,
-          military_flights: military,
-          total: allRaw.length,
-          source: "Live ADS-B",
-          timestamp: new Date().toISOString(),
-        },
-        "live",
-      );
-    }
+  const commercial = [];
+  const privateFl = [];
+  const jets = [];
+  const military = [];
+  for (const raw of allRaw) {
+    const f = classifyRawFlight(raw);
+    if (!f) continue;
+    if (f.category === "military") military.push(f);
+    else if (f.category === "jet") jets.push(f);
+    else if (f.category === "private") privateFl.push(f);
+    else commercial.push(f);
   }
+  if (commercial.length === 0) return null;
 
-  // 情况 B：实时军机成功 + 民航快照兜底（实时替换军机图层且零白屏等待）
-  if (hasMilLive && snapshotData) {
-    const liveMil = [];
-    for (const raw of allRaw) {
-      const f = classifyRawFlight(raw);
-      if (f) {
-        f.category = "military";
-        liveMil.push(f);
-      }
-    }
-    if (liveMil.length > 0) {
-      const comm = Array.isArray(snapshotData.commercial_flights) ? snapshotData.commercial_flights : [];
-      const priv = Array.isArray(snapshotData.private_flights) ? snapshotData.private_flights : [];
-      const jets = Array.isArray(snapshotData.private_jets) ? snapshotData.private_jets : [];
-      return normalizeFlightsPayload(
-        {
-          commercial_flights: comm,
-          private_flights: priv,
-          private_jets: jets,
-          military_flights: liveMil,
-          total: comm.length + priv.length + jets.length + liveMil.length,
-          source: "Live Mil + Snapshot",
-          timestamp: new Date().toISOString(),
-        },
-        "live",
-      );
-    }
-  }
-
-  // 情况 C：回退静态快照
-  if (snapshotData) {
-    const fallback = normalizeFlightsPayload(snapshotData, "snapshot");
-    if (fallback.total > 0) return fallback;
-  }
-
-  return null;
+  return normalizeFlightsPayload(
+    {
+      commercial_flights: commercial,
+      private_flights: privateFl,
+      private_jets: jets,
+      military_flights: military,
+      total: allRaw.length,
+      source: "Live ADS-B",
+      timestamp: new Date().toISOString(),
+    },
+    "live",
+  );
 }
 
 /**
- * 获取全球实时航班数据 (优先本地开发代理或 Cloudflare Worker 反代，不可用时自动平滑降级到静态快照)
+ * 获取全球实时航班数据 (本地开发代理或自建非云机房反代优先实时拉取；纯静态/Cloudflare Workers 跳过被 OpenSky 拦截的超时请求，0.3 秒直出全量快照)
  */
 export async function fetchFlightsData() {
   const base = import.meta.env.BASE_URL || "/";
@@ -296,10 +269,11 @@ export async function fetchFlightsData() {
     } catch (err) {
       // 忽略并降级
     }
-  } else if (EXTERNAL_API_BASE) {
-    // 1b. GitHub Pages + Cloudflare Worker 实时反代（并行拉取快照，最快 1 秒出图不卡顿）
+  } else if (EXTERNAL_API_BASE && !isCloudflareWorkersHost(EXTERNAL_API_BASE)) {
+    // 1b. 自建非 Cloudflare 代理（如家宽/轻量主机）：尝试实时拉取全量 OpenSky 航班；
+    // *.workers.dev 已知被 OpenSky 在网络防火墙层丢包，直接跳过以避免 10 秒无效转圈与 502 报错
     try {
-      const livePayload = await fetchLiveFlightsViaWorker(EXTERNAL_API_BASE, snapshotUrl);
+      const livePayload = await fetchLiveFlightsViaExternalProxy(EXTERNAL_API_BASE);
       if (livePayload && livePayload.total > 0) {
         lastValidFlightsPayload = livePayload;
         return livePayload;
