@@ -120,12 +120,27 @@ export function useSatellites({ enabled }) {
     });
   }, []);
 
-  // 1. 懒加载轨道要素目录（仅进入卫星模块时加载）
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 1. 懒加载轨道要素目录（仅进入卫星模块时加载；支持先秒开后后台无感热升级）
   const loadCatalog = useCallback(async ({ forceRefresh = false } = {}) => {
     setIsLoading(true);
     setRateLimitMessage("");
     try {
-      const next = await fetchSatelliteCatalog({ forceRefresh });
+      const next = await fetchSatelliteCatalog({
+        forceRefresh,
+        onLiveUpgrade: (freshCatalog) => {
+          if (!mountedRef.current || !freshCatalog) return;
+          setCatalog(freshCatalog);
+        },
+      });
+      if (!mountedRef.current) return;
       if (next.rateLimitedNote) {
         setRateLimitMessage(next.rateLimitedNote);
       }
@@ -133,7 +148,7 @@ export function useSatellites({ enabled }) {
     } catch (err) {
       console.warn("[useSatellites] Catalog load error:", err);
     } finally {
-      setIsLoading(false);
+      if (mountedRef.current) setIsLoading(false);
     }
   }, []);
 

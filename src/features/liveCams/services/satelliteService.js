@@ -99,6 +99,7 @@ function writeIdbCsvCache(record) {
 
 let memoryCatalog = null;
 let lastManualAttemptMs = 0;
+let bgRevalidatePromise = null;
 
 // 应急保底轨道要素（仅当网络与静态快照均不可达时避免白屏，状态标为 unavailable）
 const EMERGENCY_FALLBACK_CATALOG = {
@@ -450,7 +451,29 @@ function normalizeCatalogPayload(raw, metaOverrides = {}) {
   };
 }
 
-export async function fetchSatelliteCatalog({ forceRefresh = false } = {}) {
+async function fetchLiveCelesTrakCsv() {
+  const candidates = [
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=csv",
+    ...(API_BASE ? [`${API_BASE}/api/raw/celestrak?group=active`] : []),
+  ];
+  for (const candidateUrl of candidates) {
+    try {
+      const res = await fetch(candidateUrl, { signal: AbortSignal.timeout(14000) });
+      if (res.ok) {
+        const txt = await res.text();
+        if (txt.startsWith("OBJECT_NAME,")) {
+          const fetchedAt = res.headers.get("X-Proxy-Fetched-At") || new Date().toISOString();
+          const cacheHit = (res.headers.get("X-Proxy-Cache") || "").startsWith("HIT");
+          await writeIdbCsvCache({ csvText: txt, fetchedAt });
+          return { csvText: txt, fetchedAt, cacheHit };
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export async function fetchSatelliteCatalog({ forceRefresh = false, onLiveUpgrade = null } = {}) {
   if (forceRefresh) {
     const now = Date.now();
     if (now - lastManualAttemptMs < MANUAL_REFRESH_COOLDOWN_MS && memoryCatalog) {
@@ -497,78 +520,122 @@ export async function fetchSatelliteCatalog({ forceRefresh = false } = {}) {
       // 回退静态快照
     }
   } else {
-    // 1b. GitHub Pages 线上模式：CelesTrak 原生开放 CORS (*)，优先浏览器直连并严格 2 小时 IndexedDB 本地缓存
-    // （避免云服务器公共 IP 段被 CelesTrak 限速超时），再与静态快照里的国家归属元数据融合
+    // 1b. GitHub Pages 线上模式（先秒开、后台无感热升级 Stale-While-Revalidate）：
+    // - 非手动强刷时：优先 0.5–1 秒内用本地 IndexedDB 缓存或站内快照立刻画出全部 19,700+ 颗卫星；
+    // - 若缓存缺失或超过 2 小时：在后台静默浏览器直连 CelesTrak (CORS *) 拉取当天最新轨道要素，
+    //   拉完后通过 onLiveUpgrade 无感热替换并写入 2 小时 IndexedDB 缓存，彻底告别 5–10 秒首屏等待。
     try {
-      const snapPromise = fetch(snapshotUrl, { signal: AbortSignal.timeout(12000) })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null);
+      const [idbHit, snapshotRaw] = await Promise.all([
+        readIdbCsvCache(),
+        fetch(snapshotUrl, { signal: AbortSignal.timeout(12000) })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
 
-      const idbHit = await readIdbCsvCache();
       const idbFresh = Boolean(
         idbHit?.csvText &&
         idbHit.fetchedAt &&
         Date.now() - Date.parse(idbHit.fetchedAt) < CELESTRAK_CACHE_TTL_MS,
       );
 
-      let csvText = "";
-      let fetchedAtHeader = "";
-      let cacheHit = false;
-
+      // 情况 1：2 小时内本地缓存有效且非手动强刷 → 直接秒开最新缓存
       if (idbFresh && !forceRefresh) {
-        csvText = idbHit.csvText;
-        fetchedAtHeader = idbHit.fetchedAt;
-        cacheHit = true;
-      } else {
-        // 优先浏览器直连 CelesTrak (Access-Control-Allow-Origin: *)；仅失败时尝试 Worker 备源
-        const candidates = [
-          "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=csv",
-          ...(API_BASE ? [`${API_BASE}/api/raw/celestrak?group=active`] : []),
-        ];
-        for (const candidateUrl of candidates) {
-          try {
-            const res = await fetch(candidateUrl, { signal: AbortSignal.timeout(12000) });
-            if (res.ok) {
-              const txt = await res.text();
-              if (txt.startsWith("OBJECT_NAME,")) {
-                csvText = txt;
-                fetchedAtHeader = res.headers.get("X-Proxy-Fetched-At") || new Date().toISOString();
-                cacheHit = (res.headers.get("X-Proxy-Cache") || "").startsWith("HIT");
-                await writeIdbCsvCache({ csvText, fetchedAt: fetchedAtHeader });
-                break;
-              }
-            }
-          } catch {}
-        }
-        // 若实时请求短暂受限但 IndexedDB 里有较新缓存，先用之
-        if (!csvText && idbHit?.csvText) {
-          csvText = idbHit.csvText;
-          fetchedAtHeader = idbHit.fetchedAt || new Date().toISOString();
-          cacheHit = true;
-        }
-      }
-
-      const snapshotRaw = await snapPromise;
-      if (csvText) {
-        const merged = mergeLiveCsvWithSnapshot(csvText, snapshotRaw, fetchedAtHeader);
+        const merged = mergeLiveCsvWithSnapshot(idbHit.csvText, snapshotRaw, idbHit.fetchedAt);
         if (merged) {
           const normalized = normalizeCatalogPayload(merged, {
             source: "celestrak-gp-csv",
-            cacheHit,
+            cacheHit: true,
             apiReachable: true,
           });
           memoryCatalog = normalized;
           return normalized;
         }
       }
-      if (snapshotRaw && hasCatalogPayload(snapshotRaw)) {
-        const normalized = normalizeCatalogPayload(snapshotRaw, {
+
+      // 情况 2：手动点击刷新按钮 → 直接等待拉取当天最新 CelesTrak 数据
+      if (forceRefresh) {
+        const live = await fetchLiveCelesTrakCsv();
+        if (live?.csvText) {
+          const merged = mergeLiveCsvWithSnapshot(live.csvText, snapshotRaw, live.fetchedAt);
+          if (merged) {
+            const normalized = normalizeCatalogPayload(merged, {
+              source: "celestrak-gp-csv",
+              cacheHit: live.cacheHit,
+              apiReachable: true,
+            });
+            memoryCatalog = normalized;
+            return normalized;
+          }
+        }
+      }
+
+      // 情况 3：首次进入或缓存超过 2 小时 → 先用旧缓存/站内快照 1 秒内秒开，再后台静默热升级
+      let instantCatalog = null;
+      if (idbHit?.csvText) {
+        const mergedOld = mergeLiveCsvWithSnapshot(
+          idbHit.csvText,
+          snapshotRaw,
+          idbHit.fetchedAt || new Date().toISOString(),
+        );
+        if (mergedOld) {
+          instantCatalog = normalizeCatalogPayload(mergedOld, {
+            source: "celestrak-gp-csv",
+            cacheHit: true,
+            apiReachable: true,
+          });
+        }
+      }
+      if (!instantCatalog && snapshotRaw && hasCatalogPayload(snapshotRaw)) {
+        instantCatalog = normalizeCatalogPayload(snapshotRaw, {
           source: "static-snapshot",
           cacheHit: true,
           apiReachable: false,
         });
-        memoryCatalog = normalized;
-        return normalized;
+      }
+
+      if (instantCatalog) {
+        memoryCatalog = instantCatalog;
+        // 触发后台静默拉取 CelesTrak 最新轨道（单飞去重，不阻塞首屏）
+        if (!bgRevalidatePromise) {
+          bgRevalidatePromise = fetchLiveCelesTrakCsv()
+            .then((live) => {
+              if (!live?.csvText) return null;
+              const merged = mergeLiveCsvWithSnapshot(live.csvText, snapshotRaw, live.fetchedAt);
+              if (!merged) return null;
+              const freshNormalized = normalizeCatalogPayload(merged, {
+                source: "celestrak-gp-csv",
+                cacheHit: live.cacheHit,
+                apiReachable: true,
+              });
+              memoryCatalog = freshNormalized;
+              return freshNormalized;
+            })
+            .catch(() => null)
+            .finally(() => {
+              bgRevalidatePromise = null;
+            });
+        }
+        if (typeof onLiveUpgrade === "function") {
+          bgRevalidatePromise.then((fresh) => {
+            if (fresh) onLiveUpgrade(fresh);
+          });
+        }
+        return instantCatalog;
+      }
+
+      // 极端兜底：静态快照不可用时直接同步等待拉取 CelesTrak
+      const live = await fetchLiveCelesTrakCsv();
+      if (live?.csvText) {
+        const merged = mergeLiveCsvWithSnapshot(live.csvText, snapshotRaw, live.fetchedAt);
+        if (merged) {
+          const normalized = normalizeCatalogPayload(merged, {
+            source: "celestrak-gp-csv",
+            cacheHit: live.cacheHit,
+            apiReachable: true,
+          });
+          memoryCatalog = normalized;
+          return normalized;
+        }
       }
     } catch {
       // 回退静态快照
