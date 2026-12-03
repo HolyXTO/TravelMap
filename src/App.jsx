@@ -17,6 +17,7 @@ import {
   LogIn,
   MapPin,
   MapPinned,
+  Minus,
   Pencil,
   Plus,
   Quote,
@@ -140,9 +141,50 @@ const CHINA_BOUNDS = [
   [54, 135],
 ];
 const CHINA_MODAL_BOUNDS = [
-  [18, 73],
-  [54, 125],
+  [18.0, 73.4],
+  [53.7, 135.2],
 ];
+// Principal mainland/core bounds [[south, west], [north, east]] so countries with
+// distant overseas territories or antimeridian wraps frame their core territory cleanly.
+const COUNTRY_PRINCIPAL_BOUNDS = {
+  CHN: CHINA_MODAL_BOUNDS,
+  RUS: [[41.1, 19.5], [77.8, 190.4]],
+  FRA: [[41.25, -5.25], [51.15, 9.65]],
+  USA: [[24.4, -124.9], [49.45, -66.85]],
+  GBR: [[49.85, -8.25], [60.88, 1.85]],
+  NLD: [[50.72, 3.32], [53.58, 7.26]],
+  DNK: [[54.52, 8.02], [57.78, 15.22]],
+  NOR: [[57.9, 4.5], [71.2, 31.2]],
+  ESP: [[35.95, -9.35], [43.82, 4.35]],
+  PRT: [[36.92, -9.55], [42.18, -6.15]],
+  AUS: [[-43.68, 113.1], [-10.55, 153.7]],
+  NZL: [[-47.35, 166.35], [-34.35, 178.65]],
+  CAN: [[41.65, -141.0], [72.5, -52.6]],
+  CHL: [[-55.95, -75.75], [-17.48, -66.4]],
+  ECU: [[-5.05, -81.1], [1.5, -75.15]],
+  JPN: [[26.0, 127.3], [45.6, 145.9]],
+  FJI: [[-19.2, 177.0], [-16.1, 180.6]],
+  KIR: [[-4.8, 169.4], [4.8, 202.7]],
+  ZAF: [[-34.85, 16.45], [-22.1, 32.95]],
+  ATA: [[-85.0, -180.0], [-62.0, 180.0]],
+};
+const ANTIMERIDIAN_UNWRAP_COUNTRIES = new Set(["RUS", "FJI", "KIR"]);
+const CHINA_REGION_LABEL_CENTERS = {
+  "CHN-1155": [40.65, 116.3], // 北京
+  "CHN-1816": [39.32, 118.45], // 天津
+  "CHN-1811": [38.05, 115.1], // 河北
+  "CHN-1819": [31.22, 122.42], // 上海
+  "CHN-1818": [33.25, 119.55], // 江苏
+  "CHN-1820": [29.0, 120.2], // 浙江
+  "CHN-1179": [31.85, 117.15], // 安徽
+  "CHN-1180": [23.68, 113.55], // 广东
+  "CN-HK": [21.82, 115.18], // 香港
+  "CN-MO": [21.42, 112.92], // 澳门
+  "CHN-1150": [38.55, 101.85], // 甘肃
+  "CHN-1803": [37.35, 106.05], // 宁夏
+  "CHN-1804": [35.2, 108.95], // 陕西
+  "CHN-1838": [43.65, 114.8], // 内蒙古
+};
 const WORLD_BOUNDS = [
   [-56, -170],
   [81, 179],
@@ -1174,6 +1216,23 @@ const COUNTRY_LABEL_CENTERS = {
   PRK: [40.25, 127.35],
   KOR: [36.35, 127.85],
   JPN: [38.1, 138.15],
+  CHN: [35.6, 103.8],
+  FRA: [46.6, 2.3],
+  RUS: [61.8, 94.0],
+  USA: [39.6, -98.4],
+  GBR: [54.2, -2.5],
+  NLD: [52.2, 5.4],
+  DNK: [56.0, 9.8],
+  NOR: [61.4, 8.8],
+  ESP: [40.2, -3.7],
+  PRT: [39.6, -8.1],
+  AUS: [-25.5, 134.5],
+  NZL: [-41.8, 172.6],
+  CAN: [57.5, -104.5],
+  CHL: [-35.2, -71.5],
+  ECU: [-1.4, -78.4],
+  FJI: [-17.8, 178.0],
+  ZAF: [-28.8, 24.8],
 };
 
 const COUNTRY_GLOBE_ANCHORS = {
@@ -8827,6 +8886,7 @@ function CountryModal({
   const [showMapLabels, setShowMapLabels] = useState(true);
   const [showLockedPlaces, setShowLockedPlaces] = useState(false);
   const [focusedModalPlaceRequest, setFocusedModalPlaceRequest] = useState(null);
+  const [mapFocusCityRequest, setMapFocusCityRequest] = useState(null);
   const visitedRegions = new Set();
   const visitedCities = new Set();
   for (const visit of visits) {
@@ -8858,6 +8918,11 @@ function CountryModal({
     [countryPlaces, modalVisitedPlaceIds],
   );
   const handleModalPlaceFocus = useCallback((placeId) => {
+    setFocusedModalPlaceRequest({ placeId, token: Date.now() });
+  }, []);
+  const handleLocateCityOnMap = useCallback((placeId) => {
+    if (!placeId) return;
+    setMapFocusCityRequest({ placeId, token: Date.now() });
     setFocusedModalPlaceRequest({ placeId, token: Date.now() });
   }, []);
   const modalVisitedByLevel = useMemo(() => {
@@ -8899,6 +8964,14 @@ function CountryModal({
     setExpandedGroups(new Set());
   }, [country.id]);
 
+  useEffect(() => {
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") onClose?.();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
   function toggleGroup(groupId) {
     setExpandedGroups((current) => {
       const next = new Set(current);
@@ -8923,11 +8996,6 @@ function CountryModal({
 
   const regionProgress = regionTotal ? Math.min(100, (visitedRegions.size / regionTotal) * 100) : 0;
   const cityProgress = cityTotal ? Math.min(100, (visitedCities.size / cityTotal) * 100) : 0;
-  const coveredRegionText = regionTotal
-    ? `覆盖 ${visitedRegions.size} 省 / 自治区`
-    : country.id === "CHN"
-      ? "尚未覆盖省 / 自治区"
-      : "当前国家暂无省级边界数据";
 
   const comparisonMode = activeProfile === "all" && profiles.length >= 2;
   const comparisonGroupOrder = useMemo(() => {
@@ -8957,14 +9025,10 @@ function CountryModal({
     const targetRegionProgress = regionTotal ? Math.min(100, (targetRegions.size / regionTotal) * 100) : 0;
     const targetCityProgress = cityTotal ? Math.min(100, (targetCities.size / cityTotal) * 100) : 0;
     return {
-      coveredRegionText: regionTotal
-        ? `覆盖 ${targetRegions.size} 省 / 自治区`
-        : country.id === "CHN"
-          ? "尚未覆盖省 / 自治区"
-          : "当前国家暂无省级边界数据",
       grouped: targetGrouped,
       regionProgress: targetRegionProgress,
       cityProgress: targetCityProgress,
+      visitCount: targetVisits.length,
       visitedCities: targetCities,
       visitedRegions: targetRegions,
     };
@@ -8979,80 +9043,195 @@ function CountryModal({
     [cityPlaces, comparisonGroupOrder, country, placeLookup, profiles, regionPlaces, showLockedPlaces, visits],
   );
 
+  const activeProfileObj = useMemo(
+    () => profiles.find((item) => item.id === activeProfile) || null,
+    [activeProfile, profiles],
+  );
+
+  const countryDisplayName = displayPlaceName(country);
+  const countryEnglishName = country.name && country.name !== countryDisplayName ? country.name : "";
+  const rawContinent =
+    country.continent === "Americas"
+      ? SOUTH_AMERICA_CODES.has(country.id)
+        ? "South America"
+        : "North America"
+      : country.continent;
+  const continentLabel = CONTINENT_LABELS[rawContinent] || rawContinent || "";
+  const continentColor = CONTINENT_ACCENTS[continentLabel] || "#059669";
+
+  function resolvePanelTone(profile) {
+    const targetId = profile?.id || (activeProfile !== "all" ? activeProfile : null);
+    const firstId = profiles[0]?.id || "person-a";
+    const secondId = profiles[1]?.id || "person-b";
+    if (targetId === firstId) return "tone-xiao";
+    if (targetId === secondId) return "tone-tang";
+    return "tone-emerald";
+  }
+
   function renderSummaryPanel(summary = null, profile = null) {
     const targetGroups = summary?.grouped || grouped;
     const targetVisitedRegions = summary?.visitedRegions || visitedRegions;
     const targetVisitedCities = summary?.visitedCities || visitedCities;
     const targetRegionProgress = summary?.regionProgress ?? regionProgress;
     const targetCityProgress = summary?.cityProgress ?? cityProgress;
+    const targetVisitCount = summary?.visitCount ?? visits.length;
     const allGroupsOpen = targetGroups.length > 0 && targetGroups.every((group) => expandedGroups.has(group.id));
+    const toneClass = resolvePanelTone(profile);
+    const isUnlocked = targetVisitCount > 0 || targetVisitedCities.size > 0;
+
     return (
-      <aside className={comparisonMode ? "modal-summary comparison-profile-summary" : "modal-summary"}>
-        {profile && <div className="modal-profile-title">{profile.name}</div>}
+      <aside
+        className={`modal-summary ${toneClass}${comparisonMode ? " comparison-profile-summary" : ""}`}
+      >
+        {profile && (
+          <div className="modal-profile-title">
+            <span className="modal-profile-identity">
+              <span className="modal-profile-dot" aria-hidden="true" />
+              <span className="modal-profile-name">{profile.name}</span>
+            </span>
+            <span className={`modal-profile-badge${isUnlocked ? "" : " muted"}`}>
+              {targetVisitedCities.size > 0
+                ? `${targetVisitedCities.size} 城`
+                : isUnlocked
+                  ? "已到访"
+                  : "待解锁"}
+            </span>
+          </div>
+        )}
         <div className="modal-stat-cards">
-          <article className="modal-stat-card">
-            <p>州 / 省 / 行政区</p>
-            <strong>
-              {regionTotal ? targetVisitedRegions.size : "-"}
-              {regionTotal && <span> / {regionTotal}</span>}
-            </strong>
-            <div className="modal-progress">
-              <span style={{ width: `${targetRegionProgress}%` }} />
-            </div>
-            <small>
-              {regionTotal
-                ? `已点亮 ${targetVisitedRegions.size} 省 / 自治区 · ${targetRegionProgress.toFixed(1)}%`
-                : "当前国家暂无省级边界数据"}
-            </small>
-          </article>
-          <article className="modal-stat-card">
-            <p>打卡城市</p>
-            <strong>
-              {cityTotal ? targetVisitedCities.size : targetVisitedCities.size}
-              {cityTotal && <span> / {cityTotal}</span>}
-            </strong>
-            {cityTotal && (
-              <div className="modal-progress">
-                <span style={{ width: `${targetCityProgress}%` }} />
-              </div>
-            )}
-            <small>
-              共 {targetVisitedCities.size} 座城市
-              {cityTotal ? ` · ${targetCityProgress.toFixed(1)}%` : ""}
-            </small>
-          </article>
+          {regionTotal > 0 ? (
+            <>
+              <article className="modal-stat-card">
+                <div className="modal-stat-head">
+                  <p>州 / 省 / 行政区</p>
+                  <span className="modal-stat-pct">{targetRegionProgress.toFixed(1)}%</span>
+                </div>
+                <strong>
+                  {targetVisitedRegions.size}
+                  <span> / {regionTotal}</span>
+                </strong>
+                <div className="modal-progress">
+                  <span style={{ width: `${targetRegionProgress}%` }} />
+                </div>
+                <small>已点亮 {targetVisitedRegions.size} 省 / 自治区</small>
+              </article>
+              <article className="modal-stat-card">
+                <div className="modal-stat-head">
+                  <p>解锁城市</p>
+                  {cityTotal && <span className="modal-stat-pct">{targetCityProgress.toFixed(1)}%</span>}
+                </div>
+                <strong>
+                  {targetVisitedCities.size}
+                  {cityTotal && <span> / {cityTotal}</span>}
+                </strong>
+                {cityTotal && (
+                  <div className="modal-progress">
+                    <span style={{ width: `${targetCityProgress}%` }} />
+                  </div>
+                )}
+                <small>共解锁 {targetVisitedCities.size} 座城市</small>
+              </article>
+            </>
+          ) : (
+            <>
+              <article className="modal-stat-card">
+                <div className="modal-stat-head">
+                  <p>解锁城市</p>
+                  <span className={`modal-stat-pct${isUnlocked ? "" : " muted"}`}>
+                    {isUnlocked ? "已点亮" : "待探索"}
+                  </span>
+                </div>
+                <strong>
+                  {targetVisitedCities.size}
+                  <span> 座</span>
+                </strong>
+                <div className="modal-progress">
+                  <span style={{ width: `${isUnlocked ? 100 : 0}%` }} />
+                </div>
+                <small>
+                  {targetVisitCount > 0
+                    ? `共记录 ${targetVisitCount} 条足迹${targetGroups.length > 0 ? ` · ${targetGroups.length} 个片区` : ""}`
+                    : "暂未留下足迹记录"}
+                </small>
+              </article>
+            </>
+          )}
         </div>
         <div className="modal-summary-title">
           <h3>足迹记录</h3>
-          <button onClick={() => setShowLockedPlaces((value) => !value)} type="button">
-            {showLockedPlaces ? "隐藏未解锁" : "显示未解锁"}
-          </button>
-          {targetGroups.length > 0 && (
-            <button onClick={() => toggleAllGroups(targetGroups)} type="button">
-              {allGroupsOpen ? "全部收起 -" : "全部展开 +"}
-            </button>
-          )}
-        </div>
-        {targetGroups.length === 0 && <p className="empty">尚未标记地点。</p>}
-        {targetGroups.map((group) => (
-          <div className="admin-group modal-group" key={group.id}>
-            <button onClick={() => toggleGroup(group.id)} type="button">
-              <strong>{group.name}</strong>
-              <span>
-                {group.total ? `${group.count} / ${group.total} 城市` : `${group.count} 城市 / 地点`} {expandedGroups.has(group.id) ? "-" : "+"}
-              </span>
-            </button>
-            {expandedGroups.has(group.id) && (
-              <div className="modal-city-list">
-                {group.cities.map((city) => (
-                  <span className={city.visited ? "" : "locked"} key={city.id || city.name}>
-                    {city.name}
-                  </span>
-                ))}
-              </div>
+          <div className="modal-summary-actions">
+            {country.id === "CHN" && (
+              <button
+                className={showLockedPlaces ? "active" : ""}
+                onClick={() => setShowLockedPlaces((value) => !value)}
+                type="button"
+              >
+                {showLockedPlaces ? "隐藏未解锁" : "显示未解锁"}
+              </button>
+            )}
+            {targetGroups.length > 0 && (
+              <button onClick={() => toggleAllGroups(targetGroups)} type="button">
+                {allGroupsOpen ? "全部收起" : "全部展开"}
+              </button>
             )}
           </div>
-        ))}
+        </div>
+        {targetGroups.length === 0 && (
+          <div className="modal-empty-state">
+            <Compass size={22} aria-hidden="true" />
+            <p>尚未解锁该国城市</p>
+          </div>
+        )}
+        <div className="modal-group-list">
+          {targetGroups.map((group) => {
+            const isOpen = expandedGroups.has(group.id);
+            const hasVisited = group.count > 0;
+            return (
+              <div
+                className={`admin-group modal-group${isOpen ? " is-open" : ""}${hasVisited ? "" : " is-locked-group"}`}
+                key={group.id}
+              >
+                <button
+                  aria-expanded={isOpen}
+                  onClick={() => toggleGroup(group.id)}
+                  type="button"
+                >
+                  <span className="modal-group-label">
+                    <span className={`modal-group-dot${hasVisited ? " active" : ""}`} aria-hidden="true" />
+                    <strong>{group.name}</strong>
+                  </span>
+                  <span className="modal-group-meta">
+                    <span className="modal-group-count">
+                      {group.total ? `${group.count} / ${group.total}` : `${group.count} 城`}
+                    </span>
+                    <ChevronDown className="modal-group-chevron" size={15} aria-hidden="true" />
+                  </span>
+                </button>
+                {isOpen && (
+                  <div className="modal-city-list">
+                    {group.cities.map((city) =>
+                      city.visited ? (
+                        <button
+                          className="modal-city-chip visited"
+                          key={city.id || city.name}
+                          onClick={() => handleLocateCityOnMap(city.id)}
+                          title={`在地图中定位 ${city.name}`}
+                          type="button"
+                        >
+                          {city.name}
+                        </button>
+                      ) : (
+                        <span className="modal-city-chip locked" key={city.id || city.name}>
+                          {city.name}
+                        </span>
+                      ),
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </aside>
     );
   }
@@ -9067,17 +9246,35 @@ function CountryModal({
       }}
       role="presentation"
     >
-      <section className="country-modal" role="dialog" aria-modal="true">
+      <section className="country-modal" role="dialog" aria-modal="true" aria-label={countryDisplayName}>
         <header className="modal-head">
-          <div>
-            <p className="eyebrow">Country</p>
-            <h2>
+          <div className="modal-head-main">
+            <div className="modal-head-flag">
               <FlagIcon place={country} />
-              {displayPlaceName(country)}
-            </h2>
-            <span>{country.name}</span>
+            </div>
+            <div className="modal-head-text">
+              <div className="modal-head-title-row">
+                <h2>{countryDisplayName}</h2>
+                {continentLabel && (
+                  <span
+                    className="modal-continent-pill"
+                    style={{ "--continent-color": continentColor }}
+                  >
+                    {continentLabel}
+                  </span>
+                )}
+                <span className={`modal-status-pill${visits.length > 0 ? " unlocked" : ""}`}>
+                  {visitedCities.size > 0
+                    ? `共解锁 ${visitedCities.size} 城`
+                    : visits.length > 0
+                      ? "已点亮"
+                      : "待解锁"}
+                </span>
+              </div>
+              {countryEnglishName && <span className="modal-head-subtitle">{countryEnglishName}</span>}
+            </div>
           </div>
-          <button aria-label="关闭" className="icon-button" onClick={onClose} type="button">
+          <button aria-label="关闭" className="icon-button modal-close-button" onClick={onClose} type="button">
             <X size={18} />
           </button>
         </header>
@@ -9108,21 +9305,25 @@ function CountryModal({
           )}
           <div className="modal-map-wrap">
             <div className="modal-map-toolbar">
-              <button
-                className={modalMapLevel === "region" ? "active" : ""}
-                disabled={country.id !== "CHN"}
-                onClick={() => setModalMapLevel("region")}
-                type="button"
-              >
-                省级
-              </button>
-              <button
-                className={modalMapLevel === "city" ? "active" : ""}
-                onClick={() => setModalMapLevel("city")}
-                type="button"
-              >
-                市级
-              </button>
+              {country.id === "CHN" && (
+                <>
+                  <button
+                    className={modalMapLevel === "region" ? "active" : ""}
+                    onClick={() => setModalMapLevel("region")}
+                    type="button"
+                  >
+                    省级
+                  </button>
+                  <button
+                    className={modalMapLevel === "city" ? "active" : ""}
+                    onClick={() => setModalMapLevel("city")}
+                    type="button"
+                  >
+                    市级
+                  </button>
+                  <span className="modal-map-toolbar-divider" aria-hidden="true" />
+                </>
+              )}
               <button
                 className={showMapLabels ? "active" : ""}
                 onClick={() => setShowMapLabels((value) => !value)}
@@ -9136,6 +9337,8 @@ function CountryModal({
               cityPlaces={cityPlaces}
               country={country}
               detailLevel={modalMapLevel}
+              focusCityRequest={mapFocusCityRequest}
+              placeLookup={placeLookup}
               profiles={profiles}
               regionPlaces={regionPlaces}
               showLabels={showMapLabels}
@@ -9146,76 +9349,9 @@ function CountryModal({
               mapTileSource={mapTileSource}
             />
           </div>
-          {comparisonMode ? (
-            renderSummaryPanel(profileModalSummaries[1], profileModalSummaries[1]?.profile)
-          ) : (
-          <aside className="modal-summary">
-            <div className="modal-stat-cards">
-              <article className="modal-stat-card">
-                <p>州 / 省 / 行政区</p>
-                <strong>
-                  {regionTotal ? visitedRegions.size : "-"}
-                  {regionTotal && <span> / {regionTotal}</span>}
-                </strong>
-                <div className="modal-progress">
-                  <span style={{ width: `${regionProgress}%` }} />
-                </div>
-                <small>
-                  {regionTotal
-                    ? `已点亮 ${visitedRegions.size} 省 / 自治区 · ${regionProgress.toFixed(1)}%`
-                    : "当前国家暂无省级边界数据"}
-                </small>
-              </article>
-              <article className="modal-stat-card">
-                <p>打卡城市</p>
-                <strong>
-                  {cityTotal ? visitedCities.size : visitedCities.size}
-                  {cityTotal && <span> / {cityTotal}</span>}
-                </strong>
-                {cityTotal && (
-                  <div className="modal-progress">
-                    <span style={{ width: `${cityProgress}%` }} />
-                  </div>
-                )}
-                <small>
-                  共 {visitedCities.size} 座城市
-                  {cityTotal ? ` · ${cityProgress.toFixed(1)}%` : ""}
-                </small>
-              </article>
-            </div>
-            <div className="modal-summary-title">
-              <h3>足迹记录</h3>
-              <button onClick={() => setShowLockedPlaces((value) => !value)} type="button">
-                {showLockedPlaces ? "隐藏未解锁" : "显示未解锁"}
-              </button>
-              {grouped.length > 0 && (
-                <button onClick={() => toggleAllGroups()} type="button">
-                  {expandedGroups.size === grouped.length ? "全部收起 -" : "全部展开 +"}
-                </button>
-              )}
-            </div>
-            {grouped.length === 0 && <p className="empty">尚未标记地点。</p>}
-            {grouped.map((group) => (
-              <div className="admin-group modal-group" key={group.id}>
-                <button onClick={() => toggleGroup(group.id)} type="button">
-                  <strong>{group.name}</strong>
-                  <span>
-                    {group.total ? `${group.count} / ${group.total} 城市` : `${group.count} 城市 / 地点`} {expandedGroups.has(group.id) ? "-" : "+"}
-                  </span>
-                </button>
-                {expandedGroups.has(group.id) && (
-                  <div className="modal-city-list">
-                    {group.cities.map((city) => (
-                      <span className={city.visited ? "" : "locked"} key={city.id || city.name}>
-                        {city.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
-          </aside>
-          )}
+          {comparisonMode
+            ? renderSummaryPanel(profileModalSummaries[1], profileModalSummaries[1]?.profile)
+            : renderSummaryPanel(null, activeProfileObj)}
         </div>
       </section>
     </div>
@@ -9334,26 +9470,320 @@ function buildCountryGroups(visits, placeLookup, country, options = {}) {
     .sort(compareGroups);
 }
 
-function fitMiniCountryMap(map, country, layer) {
+function shortMiniRegionLabel(label, detailLevel = "region") {
+  const raw = String(label || "").trim();
+  if (!raw) return "";
+  if (detailLevel === "region") {
+    return raw
+      .replace("维吾尔自治区", "")
+      .replace("回族自治区", "")
+      .replace("壮族自治区", "")
+      .replace("特别行政区", "")
+      .replace("自治区", "")
+      .replace(/[省市]$/, "");
+  }
+  const ethnicPattern =
+    "(?:土家族|苗族|侗族|布依族|哈尼族|彝族|傣族|景颇族|藏族|羌族|蒙古族|回族|白族|朝鲜族|壮族|瑶族|黎族|哈萨克|柯尔克孜|傈僳族|维吾尔|满族|东乡族|撒拉族)+";
+  const cleaned = raw
+    .replace(new RegExp(`${ethnicPattern}自治[州县]?$`), "")
+    .replace(/自治[州县]$/, "")
+    .replace(/(地区|林区|盟|市)$/, "");
+  return cleaned || raw;
+}
+
+function shiftRingLon(ring, delta) {
+  return ring.map(([lon, lat]) => [lon + delta, lat]);
+}
+
+function unwrapPolygonAntimeridian(polygonCoords) {
+  const outer = polygonCoords?.[0];
+  if (!Array.isArray(outer) || outer.length === 0) return polygonCoords;
+  let lonSum = 0;
+  for (const pt of outer) lonSum += pt[0];
+  const avgLon = lonSum / outer.length;
+  if (avgLon < 0) {
+    return polygonCoords.map((ring) => shiftRingLon(ring, 360));
+  }
+  return polygonCoords;
+}
+
+function unwrapFeatureForMiniMap(feature, countryId) {
+  if (!feature?.geometry || !ANTIMERIDIAN_UNWRAP_COUNTRIES.has(countryId)) return feature;
+  const { type, coordinates } = feature.geometry;
+  if (type === "Polygon") {
+    return {
+      ...feature,
+      geometry: { type, coordinates: unwrapPolygonAntimeridian(coordinates) },
+    };
+  }
+  if (type === "MultiPolygon") {
+    return {
+      ...feature,
+      geometry: { type, coordinates: coordinates.map(unwrapPolygonAntimeridian) },
+    };
+  }
+  return feature;
+}
+
+function computePrincipalBoundsFromGeometry(geometry) {
+  if (!geometry) return null;
+  const polys =
+    geometry.type === "Polygon"
+      ? [geometry.coordinates]
+      : geometry.type === "MultiPolygon"
+        ? geometry.coordinates
+        : [];
+  if (polys.length === 0) return null;
+
+  let fullMinLon = Infinity;
+  let fullMaxLon = -Infinity;
+  let fullMinLat = Infinity;
+  let fullMaxLat = -Infinity;
+
+  const stats = [];
+  for (const poly of polys) {
+    const ring = poly?.[0];
+    if (!Array.isArray(ring) || ring.length < 3) continue;
+    let minLon = Infinity;
+    let maxLon = -Infinity;
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let shoelace = 0;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [lon, lat] = ring[i];
+      if (lon < minLon) minLon = lon;
+      if (lon > maxLon) maxLon = lon;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      shoelace += (ring[j][0] + lon) * (lat - ring[j][1]);
+    }
+    if (minLon < fullMinLon) fullMinLon = minLon;
+    if (maxLon > fullMaxLon) fullMaxLon = maxLon;
+    if (minLat < fullMinLat) fullMinLat = minLat;
+    if (maxLat > fullMaxLat) fullMaxLat = maxLat;
+
+    const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
+    const area = Math.abs(shoelace / 2) * Math.max(0.15, Math.cos(midLatRad));
+    stats.push({ minLon, maxLon, minLat, maxLat, area });
+  }
+  if (stats.length === 0) return null;
+
+  const fullLonSpan = fullMaxLon - fullMinLon;
+  const fullLatSpan = fullMaxLat - fullMinLat;
+  if (stats.length === 1 || (fullLonSpan <= 24 && fullLatSpan <= 18)) {
+    return L.latLngBounds(
+      [fullMinLat, fullMinLon],
+      [fullMaxLat, fullMaxLon],
+    );
+  }
+
+  stats.sort((a, b) => b.area - a.area);
+  const primary = stats[0];
+  let cMinLon = primary.minLon;
+  let cMaxLon = primary.maxLon;
+  let cMinLat = primary.minLat;
+  let cMaxLat = primary.maxLat;
+
+  for (let i = 1; i < stats.length; i += 1) {
+    const item = stats[i];
+    const lonGap = Math.max(0, item.minLon - cMaxLon, cMinLon - item.maxLon);
+    const latGap = Math.max(0, item.minLat - cMaxLat, cMinLat - item.maxLat);
+    const dist = Math.hypot(lonGap, latGap);
+    const isClose = dist <= 6.5;
+    const isMajorCluster = item.area >= primary.area * 0.08 && dist <= 16;
+    if (isClose || isMajorCluster) {
+      cMinLon = Math.min(cMinLon, item.minLon);
+      cMaxLon = Math.max(cMaxLon, item.maxLon);
+      cMinLat = Math.min(cMinLat, item.minLat);
+      cMaxLat = Math.max(cMaxLat, item.maxLat);
+    }
+  }
+
+  return L.latLngBounds([cMinLat, cMinLon], [cMaxLat, cMaxLon]);
+}
+
+function getPrincipalCountryBounds(country, layer) {
+  if (!country) return null;
+  if (COUNTRY_PRINCIPAL_BOUNDS[country.id]) {
+    return L.latLngBounds(COUNTRY_PRINCIPAL_BOUNDS[country.id]);
+  }
+  const computed = computePrincipalBoundsFromGeometry(country.geometry);
+  if (computed?.isValid?.()) return computed;
+  const layerBounds = layer?.getBounds?.();
+  if (layerBounds?.isValid?.()) return layerBounds;
+  return null;
+}
+
+function fitMiniCountryMap(map, country, layer, options = {}) {
   if (!map || !country) return;
   if (!map._mapPane || !map._container) return;
+  const { animate = false } = options;
   try {
-    if (country.id === "CHN") {
-      map.fitBounds(L.latLngBounds(CHINA_MODAL_BOUNDS), {
-        padding: [18, 18],
-        animate: false,
-      });
-      return;
-    }
-    const bounds = layer?.getBounds?.();
+    const bounds = getPrincipalCountryBounds(country, layer);
     if (bounds?.isValid?.()) {
-      map.fitBounds(bounds, { padding: [18, 18], animate: false });
+      map.fitBounds(bounds, {
+        paddingTopLeft: [26, 54],
+        paddingBottomRight: [26, 48],
+        maxZoom: 9.5,
+        animate,
+        duration: animate ? 0.45 : undefined,
+      });
     } else if (country.center) {
-      map.setView([country.center[1], country.center[0]], 5, { animate: false });
+      map.setView([country.center[1], country.center[0]], 5, { animate });
     }
   } catch (err) {
     console.warn("fitMiniCountryMap error:", err);
   }
+}
+
+function createSubpixelMarker(latLng, options) {
+  const marker = L.marker(latLng, options);
+  // 与 L.SVG._updateTransform() 保持同一浮点像素坐标，避免缩放过程中 .round() 造成的 1px 抖动与错位
+  marker.update = function updateSubpixel() {
+    if (this._icon && this._map) {
+      const pos = this._map.project(this._latlng).subtract(this._map.getPixelOrigin());
+      L.DomUtil.setPosition(this._icon, pos);
+      this._zIndex = Math.round(pos.y) + this.options.zIndexOffset;
+      this._resetZIndex();
+    }
+    return this;
+  };
+  return marker;
+}
+
+function installSyncedMiniMapZoom(map, renderer) {
+  let rafId = null;
+  let animState = null;
+  let inMoveSequence = false;
+  const origStop = map._stop.bind(map);
+
+  const syncRendererSharpness = () => {
+    if (!renderer || !renderer._map || !renderer._container || !map._mapPane) return;
+    if (!Number.isFinite(renderer._zoom)) return;
+    const scale = map.getZoomScale(map.getZoom(), renderer._zoom);
+    // 在大跨度缩放（如复位视角或 flyTo）中段即时重投影，防止 SVG 裁切出方框或描边/圆点模糊放大
+    if (scale < 0.68 || scale > 1.9) {
+      renderer._reset();
+    }
+  };
+
+  map.on("zoom", syncRendererSharpness);
+
+  map._stop = function syncedStop() {
+    const hadZoomAnim = Boolean(animState);
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    animState = null;
+    origStop();
+    if (hadZoomAnim) {
+      queueMicrotask(() => {
+        if (!animState && !map._flyToFrame && map._mapPane && inMoveSequence) {
+          inMoveSequence = false;
+          map._moveEnd(true);
+        }
+      });
+    }
+    return this;
+  };
+
+  map._tryAnimatedZoom = function syncedTryAnimatedZoom(targetCenter, targetZoom, options = {}) {
+    if (!this._mapPane || options.animate === false) return false;
+    const startZoom = this.getZoom();
+    const clampedTargetZoom = this._limitZoom(targetZoom);
+    if (Math.abs(clampedTargetZoom - startZoom) < 1e-4) return false;
+
+    const startCenter = this.getCenter();
+    const targetLatLng = L.latLng(targetCenter);
+    const scaleTotal = this.getZoomScale(clampedTargetZoom, startZoom);
+    const p0 = this.project(startCenter, startZoom);
+    const p1 = this.project(targetLatLng, startZoom);
+    // 严格保持缩放锚点（鼠标指针或视野中心）在屏幕像素坐标静止不动
+    const fixedPoint =
+      Math.abs(scaleTotal - 1) > 1e-6
+        ? p1.multiplyBy(scaleTotal).subtract(p0).divideBy(scaleTotal - 1)
+        : null;
+
+    const zoomDeltaAbs = Math.abs(clampedTargetZoom - startZoom);
+    const durationMs =
+      typeof options.duration === "number" && options.duration > 0
+        ? options.duration * 1000
+        : Math.min(340, Math.max(185, 195 + zoomDeltaAbs * 35));
+
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+
+    const state = {
+      startTime: performance.now(),
+      durationMs,
+      startZoom,
+      targetZoom: clampedTargetZoom,
+      targetLatLng,
+      p0,
+      p1,
+      fixedPoint,
+    };
+    animState = state;
+
+    if (!inMoveSequence) {
+      inMoveSequence = true;
+      this._moveStart(true, options.noMoveStart || false);
+    }
+
+    const step = (now) => {
+      if (animState !== state || !this._mapPane) return;
+      const elapsed = now - state.startTime;
+      const rawT = Math.min(1, Math.max(0, elapsed / state.durationMs));
+      const eased = 1 - Math.pow(1 - rawT, 3);
+
+      if (rawT < 1) {
+        const curZoom = state.startZoom + (state.targetZoom - state.startZoom) * eased;
+        let curCenter;
+        if (state.fixedPoint) {
+          const curScale = this.getZoomScale(curZoom, state.startZoom);
+          const curP = state.fixedPoint.add(
+            state.p0.subtract(state.fixedPoint).divideBy(curScale),
+          );
+          curCenter = this.unproject(curP, state.startZoom);
+        } else {
+          const curP = state.p0.add(state.p1.subtract(state.p0).multiplyBy(eased));
+          curCenter = this.unproject(curP, state.startZoom);
+        }
+
+        // 在同一 rAF 帧内同步更新 SVG 矢量变换与全部注记坐标，杜绝双 CSS Transition 时序漂移
+        this._move(curCenter, curZoom, { flyTo: true });
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        rafId = null;
+        animState = null;
+        inMoveSequence = false;
+        const zoomAlreadyMatched = this._zoom === state.targetZoom;
+        this._move(state.targetLatLng, state.targetZoom);
+        if (zoomAlreadyMatched) {
+          this.fire("zoom");
+        }
+        this._moveEnd(true);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return true;
+  };
+
+  map._getTargetZoom = () => (animState ? animState.targetZoom : map.getZoom());
+
+  return () => {
+    map.off("zoom", syncRendererSharpness);
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    animState = null;
+    inMoveSequence = false;
+  };
 }
 
 function MiniCountryMap({
@@ -9361,6 +9791,8 @@ function MiniCountryMap({
   cityPlaces,
   country,
   detailLevel,
+  focusCityRequest,
+  placeLookup,
   profiles,
   regionPlaces,
   showLabels,
@@ -9373,21 +9805,43 @@ function MiniCountryMap({
   const miniRef = useRef(null);
   const mapRef = useRef(null);
   const layerRef = useRef(null);
+  const pulseLayerRef = useRef(null);
   const lastFitCountryRef = useRef(null);
   const [activeVisitPreview, setActiveVisitPreview] = useState(null);
 
   useEffect(() => {
     if (!miniRef.current || mapRef.current) return;
-    const map = L.map(miniRef.current, {
+    const container = miniRef.current;
+    const renderer = L.svg({ padding: 0.65 });
+    const map = L.map(container, {
       attributionControl: false,
       dragging: true,
       scrollWheelZoom: true,
       zoomControl: false,
+      zoomSnap: 0.1,
+      zoomDelta: 0.5,
+      wheelPxPerZoomLevel: 90,
+      minZoom: 1,
+      maxZoom: 12,
+      renderer,
     });
-    L.control.zoom({ position: "bottomleft" }).addTo(map);
+    const cleanupSyncedZoom = installSyncedMiniMapZoom(map, renderer);
     map.on("click", () => setActiveVisitPreview(null));
     mapRef.current = map;
+
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        if (mapRef.current && mapRef.current._mapPane && mapRef.current._container) {
+          mapRef.current.invalidateSize({ animate: false });
+        }
+      });
+      resizeObserver.observe(container);
+    }
+
     return () => {
+      resizeObserver?.disconnect();
+      cleanupSyncedZoom();
       map.remove();
       mapRef.current = null;
     };
@@ -9413,82 +9867,164 @@ function MiniCountryMap({
         : country.geometry
           ? [country]
           : [];
+
+    const principalBounds = getPrincipalCountryBounds(country, null);
+
     if (boundaryPlaces.length > 0) {
       const permanentLabelSpecs = [];
+      const computeFeatureStyle = (feature) => {
+        const id = feature.properties.id;
+        const visitInfo = visitedByLevel.get(id);
+        const countryVisited = country.id !== "CHN" && visitedByLevel.get(country.id);
+        const tone = visitTone(visitInfo || countryVisited, profiles, {
+          visitedFill: "#5fd38d",
+          visitedStroke: "#159352",
+          markerFill: "#0f3d24",
+        }, activeProfile);
+        return {
+          color: tone ? tone.stroke : "#b7c7d8",
+          weight: tone ? 1.25 : 0.75,
+          fillColor: tone ? tone.fill : "#f8fafc",
+          fillOpacity: tone ? 0.78 : 0.92,
+        };
+      };
+
+      const features = boundaryPlaces.map((place) =>
+        unwrapFeatureForMiniMap(placeToFeature(place), country.id),
+      );
+
       const boundaryLayer = L.geoJSON(
         {
           type: "FeatureCollection",
-          features: boundaryPlaces.map(placeToFeature),
+          features,
         },
         {
+          noClip: true,
           onEachFeature: (feature, leafletLayer) => {
             const id = feature.properties.id;
             const shouldLabel = visitedByLevel.get(id) || (country.id !== "CHN" && id === country.id);
             const isCountryFeature = feature.properties.level === "country";
-            const label = isCountryFeature
+            const fullLabel = isCountryFeature
               ? countryFeatureLabel(feature)
               : feature.properties.localName || feature.properties.name;
+
+            leafletLayer.on({
+              mouseover: () => {
+                const base = computeFeatureStyle(feature);
+                leafletLayer.setStyle({
+                  weight: Math.max(base.weight + 0.9, 1.8),
+                  fillOpacity: Math.min(0.96, base.fillOpacity + 0.14),
+                });
+              },
+              mouseout: () => {
+                boundaryLayer.resetStyle(leafletLayer);
+              },
+            });
+
             if (showLabels && shouldLabel) {
               if (!isCountryFeature) {
-                permanentLabelSpecs.push({ feature, leafletLayer, label });
+                const compactLabel =
+                  country.id === "CHN"
+                    ? shortMiniRegionLabel(fullLabel, detailLevel)
+                    : fullLabel;
+                permanentLabelSpecs.push({ feature, leafletLayer, label: compactLabel });
+                leafletLayer.bindTooltip(fullLabel, {
+                  className: "mini-map-hover-label",
+                  sticky: true,
+                });
               }
               return;
             }
-            leafletLayer.bindTooltip(label, {
+            leafletLayer.bindTooltip(fullLabel, {
               className: "mini-map-hover-label",
               sticky: true,
             });
           },
-          style: (feature) => {
-            const id = feature.properties.id;
-            const visitInfo = visitedByLevel.get(id);
-            const countryVisited = country.id !== "CHN" && visitedByLevel.get(country.id);
-            const tone = visitTone(visitInfo || countryVisited, profiles, {
-              visitedFill: "#76d69a",
-              visitedStroke: "#19a35b",
-              markerFill: "#16361f",
-            }, activeProfile);
-            return {
-              color: tone ? tone.stroke : "#9aacbd",
-              weight: tone ? 1.2 : 0.55,
-              fillColor: tone ? tone.fill : "#edf2f7",
-              fillOpacity: tone ? 0.72 : 0.46,
-            };
-          },
+          style: computeFeatureStyle,
         },
       );
       boundaryLayer.addTo(layer);
-      // 使用固定锚点 Marker 渲染省/市常驻注记：与矢量底图共用同一套 GPU 缩放过渡，避免 Tooltip 逐个读取 offsetWidth 引起缩放滞后与错位
+
+      // 使用亚像素固定锚点 Marker 渲染省/市常驻注记：与矢量底图在同一 rAF 帧内同步更新，杜绝缩放滞后与错位
+      const cityCollisionItems = [];
       for (const { feature, leafletLayer, label } of permanentLabelSpecs) {
+        const id = feature?.properties?.id;
+        const overrideCenter =
+          country.id === "CHN" && detailLevel === "region"
+            ? CHINA_REGION_LABEL_CENTERS[id]
+            : null;
         const [lon, lat] = feature?.properties?.center || [];
-        const latLng =
-          Number.isFinite(lon) && Number.isFinite(lat)
+        const latLng = overrideCenter
+          ? L.latLng(overrideCenter[0], overrideCenter[1])
+          : Number.isFinite(lon) && Number.isFinite(lat)
             ? L.latLng(lat, lon)
             : leafletLayer._map && typeof leafletLayer.getCenter === "function"
               ? leafletLayer.getCenter()
               : leafletLayer.getBounds?.()?.getCenter?.();
         if (!latLng) continue;
-        L.marker(latLng, {
+        const marker = createSubpixelMarker(latLng, {
           interactive: false,
           keyboard: false,
           pane: "tooltipPane",
           icon: L.divIcon({
-            className: "mini-map-fixed-label mini-map-sub-label",
+            className: `mini-map-fixed-label mini-map-sub-label${detailLevel === "city" ? " is-city-level" : ""}`,
             html: `<span>${escapeHtml(label)}</span>`,
             iconAnchor: [0, 0],
             iconSize: [0, 0],
           }),
         }).addTo(layer);
+        if (country.id === "CHN" && detailLevel === "city") {
+          cityCollisionItems.push({ marker, latLng, label });
+        }
       }
+
+      const updateCityLabelCollisions = () => {
+        if (!cityCollisionItems.length || !map._mapPane) return;
+        const placed = [];
+        for (const item of cityCollisionItems) {
+          const el = item.marker.getElement?.();
+          const labelEl = el?.firstElementChild || el;
+          if (!labelEl) continue;
+          const pt = map.latLngToContainerPoint(item.latLng);
+          const halfW = Math.max(18, item.label.length * 5.6 + 5);
+          const halfH = 8.5;
+          const box = [pt.x - halfW, pt.y - halfH, pt.x + halfW, pt.y + halfH];
+          const collides = placed.some(
+            (b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]),
+          );
+          if (collides) {
+            labelEl.style.opacity = "0";
+          } else {
+            labelEl.style.opacity = "1";
+            placed.push(box);
+          }
+        }
+      };
+
+      if (cityCollisionItems.length > 0) {
+        map.on("zoomend", updateCityLabelCollisions);
+        layer.on("remove", () => {
+          map.off("zoomend", updateCityLabelCollisions);
+        });
+        window.requestAnimationFrame(updateCityLabelCollisions);
+      }
+
       if (country.id !== "CHN" && showLabels) {
         const feature = placeToFeature(country);
-        const latLng = countryTooltipLatLng(feature);
+        let latLng = countryTooltipLatLng(feature);
+        if (latLng && ANTIMERIDIAN_UNWRAP_COUNTRIES.has(country.id) && latLng.lng < 0) {
+          latLng = L.latLng(latLng.lat, latLng.lng + 360);
+        }
+        if (principalBounds?.isValid?.() && (!latLng || !principalBounds.contains(latLng))) {
+          latLng = principalBounds.getCenter();
+        }
         if (latLng) {
-          L.marker(latLng, {
+          createSubpixelMarker(latLng, {
             interactive: false,
             keyboard: false,
+            pane: "tooltipPane",
             icon: L.divIcon({
-              className: "mini-map-fixed-label",
+              className: "mini-map-fixed-label mini-map-country-label",
               html: `<span>${escapeHtml(countryFeatureLabel(feature))}</span>`,
               iconAnchor: [0, 0],
               iconSize: [0, 0],
@@ -9506,10 +10042,11 @@ function MiniCountryMap({
         },
         {
           interactive: false,
+          noClip: true,
           style: {
             color: "#64748b",
-            weight: 1.25,
-            opacity: 0.9,
+            weight: 1.15,
+            opacity: 0.72,
             fillOpacity: 0,
           },
         },
@@ -9517,30 +10054,40 @@ function MiniCountryMap({
     }
 
     for (const place of visitedPlaces.filter((item) => item.level === "city")) {
-      const [lon, lat] = place.center || [];
-      if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+      const [rawLon, lat] = place.center || [];
+      if (!Number.isFinite(rawLon) || !Number.isFinite(lat)) continue;
+      const lon =
+        ANTIMERIDIAN_UNWRAP_COUNTRIES.has(country.id) && rawLon < 0
+          ? rawLon + 360
+          : rawLon;
       const visitInfo = visitedCityVisits?.get(place.mapId || place.id) ?? visitedCityVisits?.get(place.id) ?? [];
       const markerInfo = {
         count: visitInfo.length,
         profileIds: new Set(visitInfo.map((visit) => visit.profileId)),
       };
       const tone = visitTone(markerInfo, profiles, {
-        visitedFill: "#76d69a",
-        visitedStroke: "#19a35b",
-        markerFill: "#16361f",
+        visitedFill: "#5fd38d",
+        visitedStroke: "#159352",
+        markerFill: "#0f3d24",
       }, activeProfile);
-      L.circleMarker([lat, lon], {
-        radius: 4,
-        color: "#fff",
-        weight: 1.2,
-        fillColor: tone ? tone.marker : "#16361f",
-        fillOpacity: 0.92,
+      const marker = L.circleMarker([lat, lon], {
+        radius: 4.5,
+        color: "#ffffff",
+        weight: 1.6,
+        fillColor: tone ? tone.marker : "#0f3d24",
+        fillOpacity: 0.96,
         bubblingMouseEvents: false,
       })
         .bindTooltip(place.localName || place.name, {
-          className: "mini-map-label",
+          className: "mini-map-hover-label",
           permanent: false,
           sticky: true,
+        })
+        .on("mouseover", function () {
+          this.setRadius(6.5);
+        })
+        .on("mouseout", function () {
+          this.setRadius(4.5);
         })
         .on("click", (event) => {
           L.DomEvent.stopPropagation(event);
@@ -9548,26 +10095,81 @@ function MiniCountryMap({
           setActiveVisitPreview({ place, visits: visitInfo });
         })
         .addTo(layer);
+      marker.bringToFront?.();
     }
 
     layerRef.current = layer;
     const timer = window.setTimeout(() => {
       if (!mapRef.current || !map || !map._mapPane || !map._container) return;
       try {
-        map.invalidateSize();
+        map.invalidateSize({ animate: false });
         const fitKey = country.id;
         if (lastFitCountryRef.current === fitKey) return;
-        fitMiniCountryMap(map, country, layer);
+        fitMiniCountryMap(map, country, layer, { animate: false });
         lastFitCountryRef.current = fitKey;
       } catch (err) {
         console.warn("MiniCountryMap fit error:", err);
       }
-    }, 60);
+    }, 50);
 
     return () => {
       window.clearTimeout(timer);
     };
   }, [activeProfile, cityPlaces, country, detailLevel, onPlaceFocus, profiles, regionPlaces, showLabels, visitedByLevel, visitedCityVisits, visitedPlaces]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !map._mapPane || !focusCityRequest?.placeId) return;
+    const targetPlace =
+      findPlace(focusCityRequest.placeId, placeLookup) ||
+      visitedPlaces.find((item) => item.id === focusCityRequest.placeId || item.mapId === focusCityRequest.placeId);
+    const [rawLon, lat] = targetPlace?.center || [];
+    if (!Number.isFinite(rawLon) || !Number.isFinite(lat)) return;
+    const lon =
+      ANTIMERIDIAN_UNWRAP_COUNTRIES.has(country.id) && rawLon < 0
+        ? rawLon + 360
+        : rawLon;
+
+    if (pulseLayerRef.current) {
+      pulseLayerRef.current.remove();
+      pulseLayerRef.current = null;
+    }
+
+    const targetZoom = Math.max(map.getZoom(), country.id === "CHN" ? 6.0 : 5.8);
+    map.flyTo([lat, lon], Math.min(targetZoom, 8.5), { duration: 0.55 });
+
+    const pulseMarker = createSubpixelMarker([lat, lon], {
+      interactive: false,
+      keyboard: false,
+      pane: "tooltipPane",
+      icon: L.divIcon({
+        className: "mini-map-focus-pulse",
+        html: '<span class="pulse-ring"></span><span class="pulse-core"></span>',
+        iconAnchor: [0, 0],
+        iconSize: [0, 0],
+      }),
+    }).addTo(map);
+    pulseLayerRef.current = pulseMarker;
+
+    const clearTimer = window.setTimeout(() => {
+      if (pulseLayerRef.current === pulseMarker) {
+        pulseMarker.remove();
+        pulseLayerRef.current = null;
+      }
+    }, 2200);
+
+    return () => {
+      window.clearTimeout(clearTimer);
+    };
+  }, [country.id, focusCityRequest, placeLookup, visitedPlaces]);
+
+  const showDualLegend = activeProfile === "all" && profiles.length >= 2;
+  const activeSingleTone =
+    activeProfile === (profiles[0]?.id || "person-a")
+      ? PROFILE_TONES[0]
+      : activeProfile === (profiles[1]?.id || "person-b")
+        ? PROFILE_TONES[1]
+        : { fill: "#5fd38d", stroke: "#159352" };
 
   return (
     <div
@@ -9577,19 +10179,78 @@ function MiniCountryMap({
       }}
     >
       <div className="mini-country-map" ref={miniRef} />
-      <button
-        aria-label="恢复初始视野"
-        className="mini-map-reset-button"
-        onClick={() => {
-          if (mapRef.current && mapRef.current._mapPane) {
-            fitMiniCountryMap(mapRef.current, country, layerRef.current);
-          }
-        }}
-        title="恢复初始视野"
-        type="button"
-      >
-        <RotateCcw size={16} />
-      </button>
+      <div className="mini-map-controls" role="group" aria-label="地图缩放控制">
+        <button
+          aria-label="放大"
+          onClick={() => {
+            const map = mapRef.current;
+            if (!map) return;
+            const baseZoom =
+              typeof map._getTargetZoom === "function" ? map._getTargetZoom() : map.getZoom();
+            map.setZoom(baseZoom + 0.6);
+          }}
+          title="放大"
+          type="button"
+        >
+          <Plus size={15} />
+        </button>
+        <button
+          aria-label="缩小"
+          onClick={() => {
+            const map = mapRef.current;
+            if (!map) return;
+            const baseZoom =
+              typeof map._getTargetZoom === "function" ? map._getTargetZoom() : map.getZoom();
+            map.setZoom(baseZoom - 0.6);
+          }}
+          title="缩小"
+          type="button"
+        >
+          <Minus size={15} />
+        </button>
+        <span className="mini-map-controls-divider" aria-hidden="true" />
+        <button
+          aria-label="恢复初始视野"
+          onClick={() => {
+            if (mapRef.current && mapRef.current._mapPane) {
+              fitMiniCountryMap(mapRef.current, country, layerRef.current, { animate: true });
+            }
+          }}
+          title="恢复初始视野"
+          type="button"
+        >
+          <RotateCcw size={14} />
+        </button>
+      </div>
+      <div className="mini-map-legend" aria-hidden="true">
+        {showDualLegend ? (
+          <>
+            <span>
+              <i style={{ background: PROFILE_TONES[0].fill, borderColor: PROFILE_TONES[0].stroke }} />
+              {profiles[0]?.name || "Xiao"}
+            </span>
+            <span>
+              <i style={{ background: PROFILE_TONES[1].fill, borderColor: PROFILE_TONES[1].stroke }} />
+              {profiles[1]?.name || "Tang"}
+            </span>
+            <span>
+              <i style={{ background: "#5fd38d", borderColor: "#159352" }} />
+              共同解锁
+            </span>
+          </>
+        ) : (
+          <>
+            <span>
+              <i style={{ background: activeSingleTone.fill, borderColor: activeSingleTone.stroke }} />
+              已解锁
+            </span>
+            <span>
+              <i style={{ background: "#f8fafc", borderColor: "#b7c7d8" }} />
+              未解锁
+            </span>
+          </>
+        )}
+      </div>
       {activeVisitPreview && (
         <VisitPhotoOverlay
           onClose={() => setActiveVisitPreview(null)}
@@ -9642,7 +10303,7 @@ function CountryPanel({
         </span>
         <span>
           <strong>{cityCount}</strong>
-          打卡城市/地点
+          解锁城市/地点
         </span>
       </div>
 
