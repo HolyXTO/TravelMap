@@ -1,0 +1,45 @@
+name: Sync Live Flights (Every 2 Hours)
+
+on:
+  schedule:
+    # 每 2 小时第 17 分执行一次（避开整点调度高峰）
+    - cron: "17 */2 * * *"
+  push:
+    branches: ["main"]
+    paths:
+      - "tools/sync_live_flights.mjs"
+      - ".github/workflows/sync-live-flights.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "sync-live-flights"
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout sync script only (skip 5.5GB media assets)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            tools/sync_live_flights.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Fetch live global flights & upload to Supabase Storage
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://yxwflztibppjcyxdulho.supabase.co' }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          OPENSKY_CLIENT_ID: ${{ secrets.OPENSKY_CLIENT_ID }}
+          OPENSKY_CLIENT_SECRET: ${{ secrets.OPENSKY_CLIENT_SECRET }}
+        run: node tools/sync_live_flights.mjs
