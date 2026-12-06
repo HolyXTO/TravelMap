@@ -124,6 +124,7 @@ const CACHE_TTL = 60000; // 60秒主缓存
 
 // OpenSky 独立快照缓存 (保留最近一次抓取成功的民航快照，即便 OpenSky 临时限流 429 也不至于让民航数字归零)
 let cachedOpenSkyRaw = null;
+let cachedOpenSkyIsLive = false;
 let lastOpenSkyTime = 0;
 const OPENSKY_INTERVAL = 180000; // 3分钟请求间隔，彻底防止触发 OpenSky 匿名请求频率限制
 
@@ -227,6 +228,7 @@ async function fetchLiveFlights() {
           }
           if (osList.length > 500) {
             cachedOpenSkyRaw = osList;
+            cachedOpenSkyIsLive = true;
             lastOpenSkyTime = now;
           }
         }
@@ -241,6 +243,7 @@ async function fetchLiveFlights() {
   // 如果 OpenSky 当前为空，尝试从静态快照加载初始民航数据
   if (!cachedOpenSkyRaw || cachedOpenSkyRaw.length === 0) {
     cachedOpenSkyRaw = loadLocalSnapshotRaw();
+    cachedOpenSkyIsLive = false;
     lastOpenSkyTime = now;
   }
 
@@ -287,7 +290,8 @@ async function fetchLiveFlights() {
     military_flights: military,
     total: allRaw.length,
     timestamp: new Date().toISOString(),
-    source: 'live-adsb',
+    source: cachedOpenSkyIsLive ? 'live-adsb' : 'mixed-snapshot',
+    isSnapshotFallback: !cachedOpenSkyIsLive,
     counts: {
       total: allRaw.length,
       commercial: commercial.length,

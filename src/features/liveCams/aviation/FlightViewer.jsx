@@ -27,7 +27,12 @@ import {
   Loader2,
   Globe,
 } from "lucide-react";
-import { fetchAircraftDetail, fetchFlightRoute, AIRLINE_ICAO_MAP } from "../services/flightService";
+import {
+  fetchAircraftDetail,
+  fetchFlightRoute,
+  AIRLINE_ICAO_MAP,
+  formatFlightSyncMeta,
+} from "../services/flightService";
 import { getCountryDisplayName } from "../utils/airports";
 
 export default function FlightViewer({
@@ -35,6 +40,7 @@ export default function FlightViewer({
   routeData: propRouteData,
   isRouteLoading: propIsRouteLoading,
   isSnapshot = false,
+  isCloudSync = false,
   dataTimestamp = "",
   onClose,
   onLocate,
@@ -121,6 +127,7 @@ export default function FlightViewer({
 
   const altitudeFt = flight.alt ? Math.round(flight.alt * 3.28084) : 0;
   const speedKmh = flight.speed_knots ? Math.round(flight.speed_knots * 1.852) : 0;
+  const syncMeta = formatFlightSyncMeta(dataTimestamp, isSnapshot, isCloudSync);
   const countryDisplay = getCountryDisplayName(flight.country);
   const countryLabel =
     countryDisplay.zh && countryDisplay.zh !== countryDisplay.en
@@ -349,9 +356,9 @@ export default function FlightViewer({
             <span>TELEMETRY MATRIX · 飞行遥测</span>
             <span
               className="livecam-telemetry-live-tag"
-              title={isSnapshot && dataTimestamp ? `当前显示离线快照 (${dataTimestamp})` : "实时 1090ES ADS-B 遥测"}
+              title={syncMeta.tooltip}
             >
-              {isSnapshot ? "SNAPSHOT" : "1090ES SYNC"}
+              {syncMeta.badgeText}
             </span>
           </div>
           <div className="livecam-flight-telemetry-grid">

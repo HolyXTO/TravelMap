@@ -5,6 +5,7 @@
  */
 
 import { lookupAirport, greatCirclePoints, haversineKm, getCountryDisplayName } from "../utils/airports";
+import { SUPABASE_URL } from "../../../lib/supabase";
 
 // 缓存航班详情和航线，避免频繁网络请求
 const routeCache = new Map();
@@ -12,6 +13,9 @@ const aircraftCache = new Map();
 let lastValidFlightsPayload = null;
 
 const EXTERNAL_API_BASE = (import.meta.env.VITE_API_BASE || "").replace(/\/+$/, "");
+const CLOUD_SYNC_FLIGHTS_URL = SUPABASE_URL
+  ? `${SUPABASE_URL.replace(/\/+$/, "")}/storage/v1/object/public/live-data/flights.json`
+  : "";
 
 function canUseLocalBackendApi() {
   if (typeof window === "undefined") return false;
@@ -243,11 +247,39 @@ async function fetchLiveFlightsViaExternalProxy(apiBase) {
 }
 
 /**
- * 获取全球实时航班数据 (本地开发代理或自建非云机房反代优先实时拉取；纯静态/Cloudflare Workers 跳过被 OpenSky 拦截的超时请求，0.3 秒直出全量快照)
+ * 从 Supabase Storage 拉取由 GitHub Actions 定时同步的全球航班数据（单文件同名覆盖，浏览器直连 CORS *）
  */
-export async function fetchFlightsData() {
+async function fetchCloudSyncedFlights({ force = false } = {}) {
+  if (!CLOUD_SYNC_FLIGHTS_URL) return null;
+  try {
+    const res = await fetch(CLOUD_SYNC_FLIGHTS_URL, {
+      headers: { Accept: "application/json" },
+      cache: force ? "no-cache" : "default",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && (data.total > 0 || (data.commercial_flights && data.commercial_flights.length > 0))) {
+      const payload = normalizeFlightsPayload(data, "cloud");
+      if (payload.total > 0) return payload;
+    }
+  } catch (err) {
+    // 忽略网络异常并回退
+  }
+  return null;
+}
+
+/**
+ * 获取全球实时航班数据：
+ *   - 本地开发：优先尝试本地实时代理；若本地 OpenSky 限流降级，自动改读云端最新同步数据
+ *   - 线上部署：优先尝试自建非 Cloudflare 实时代理，否则直连 Supabase Storage 定时同步的全球最新航班
+ *   - 最终兜底：回退仓库内静态快照，确保永不空白
+ */
+export async function fetchFlightsData(options = {}) {
+  const { force = false } = options || {};
   const base = import.meta.env.BASE_URL || "/";
   const snapshotUrl = `${base}data/flightsSnapshot.json`.replace(/\/{2,}/g, "/");
+  let localMixedFallback = null;
 
   // 1a. 本地开发代理 (/api/flights)
   if (canUseLocalBackendApi()) {
@@ -259,10 +291,15 @@ export async function fetchFlightsData() {
       if (res.ok) {
         const data = await res.json();
         if (data && (data.total > 0 || (data.commercial_flights && data.commercial_flights.length > 0))) {
-          const payload = normalizeFlightsPayload(data, "live");
-          if (payload.total > 0) {
-            lastValidFlightsPayload = payload;
-            return payload;
+          if (!data.isSnapshotFallback) {
+            const payload = normalizeFlightsPayload(data, "live");
+            if (payload.total > 0) {
+              lastValidFlightsPayload = payload;
+              return payload;
+            }
+          } else {
+            // 本地 OpenSky 被匿名限流，仅暂存以便云端同步不可达时兜底
+            localMixedFallback = normalizeFlightsPayload(data, "snapshot");
           }
         }
       }
@@ -271,7 +308,7 @@ export async function fetchFlightsData() {
     }
   } else if (EXTERNAL_API_BASE && !isCloudflareWorkersHost(EXTERNAL_API_BASE)) {
     // 1b. 自建非 Cloudflare 代理（如家宽/轻量主机）：尝试实时拉取全量 OpenSky 航班；
-    // *.workers.dev 已知被 OpenSky 在网络防火墙层丢包，直接跳过以避免 10 秒无效转圈与 502 报错
+    // *.workers.dev 已知被 OpenSky 在网络防火墙层丢包，跳过以直接走云端同步文件
     try {
       const livePayload = await fetchLiveFlightsViaExternalProxy(EXTERNAL_API_BASE);
       if (livePayload && livePayload.total > 0) {
@@ -283,7 +320,19 @@ export async function fetchFlightsData() {
     }
   }
 
-  // 2. 降级读取静态快照
+  // 2. 拉取云端定时同步的最新全球航班 (Supabase Storage，GitHub Actions 每 2 小时覆盖更新)
+  const cloudPayload = await fetchCloudSyncedFlights({ force });
+  if (cloudPayload && cloudPayload.total > 0) {
+    lastValidFlightsPayload = cloudPayload;
+    return cloudPayload;
+  }
+
+  if (localMixedFallback && localMixedFallback.total > 0) {
+    lastValidFlightsPayload = localMixedFallback;
+    return localMixedFallback;
+  }
+
+  // 3. 降级读取静态快照
   try {
     const res = await fetch(snapshotUrl, {
       headers: { Accept: "application/json" },
@@ -301,7 +350,7 @@ export async function fetchFlightsData() {
     console.warn("[FlightService] Failed to load snapshot:", err);
   }
 
-  // 3. 如果前后端都遭遇瞬时波动，返回最近一次合法快照，坚决不让数字归零闪烁
+  // 4. 如果前后端都遭遇瞬时波动，返回最近一次合法快照，坚决不让数字归零闪烁
   if (lastValidFlightsPayload) {
     return lastValidFlightsPayload;
   }
@@ -313,8 +362,71 @@ export async function fetchFlightsData() {
     jets: [],
     military: [],
     total: 0,
+    isSnapshot: true,
+    isCloudSync: false,
     source: "offline",
     timestamp: new Date().toISOString(),
+  };
+}
+
+/**
+ * 格式化航班数据同步状态与更新时间（供侧栏和详情面板诚实展示）
+ */
+export function formatFlightSyncMeta(timestamp, isSnapshot = false, isCloudSync = false) {
+  const dt = timestamp ? new Date(timestamp) : null;
+  const valid = dt && Number.isFinite(dt.getTime());
+  const pad = (n) => String(n).padStart(2, "0");
+
+  let shortTime = "";
+  let fullTime = "";
+  let relativeText = "";
+
+  if (valid) {
+    const now = new Date();
+    const diffMin = Math.max(0, Math.round((now.getTime() - dt.getTime()) / 60000));
+    const hhmm = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    const mmdd = `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+    const isSameDay =
+      now.getFullYear() === dt.getFullYear() &&
+      now.getMonth() === dt.getMonth() &&
+      now.getDate() === dt.getDate();
+
+    shortTime = isSameDay ? hhmm : `${mmdd} ${hhmm}`;
+    fullTime = `${dt.getFullYear()}-${mmdd} ${hhmm}`;
+
+    if (diffMin < 2) relativeText = "刚刚";
+    else if (diffMin < 60) relativeText = `${diffMin} 分钟前`;
+    else if (diffMin < 24 * 60) relativeText = `${Math.floor(diffMin / 60)} 小时前`;
+    else relativeText = `${Math.floor(diffMin / (24 * 60))} 天前`;
+  }
+
+  if (isSnapshot) {
+    return {
+      mode: "snapshot",
+      badgeText: "SNAPSHOT",
+      sidebarText: valid ? `离线快照 · ${fullTime}` : "离线快照",
+      tooltip: valid ? `当前为离线静态快照 (${fullTime})` : "当前为离线静态快照",
+    };
+  }
+
+  if (isCloudSync) {
+    return {
+      mode: "cloud",
+      badgeText: shortTime ? `SYNC · ${shortTime}` : "CLOUD SYNC",
+      sidebarText: valid
+        ? `云端同步 · ${shortTime}（${relativeText}）`
+        : "云端定时同步",
+      tooltip: valid
+        ? `全球 ADS-B 云端定时同步（更新于 ${fullTime}，每 2 小时自动刷新）`
+        : "全球 ADS-B 云端定时同步（每 2 小时自动刷新）",
+    };
+  }
+
+  return {
+    mode: "live",
+    badgeText: "1090ES SYNC",
+    sidebarText: valid ? `实时 ADS-B · ${shortTime}` : "实时 ADS-B",
+    tooltip: valid ? `实时 1090ES ADS-B 遥测 (${fullTime})` : "实时 1090ES ADS-B 遥测",
   };
 }
 
@@ -337,7 +449,13 @@ function normalizeFlightsPayload(data, sourceMode) {
     military: mil,
     total: all.length,
     isSnapshot: sourceMode === "snapshot",
-    source: sourceMode === "snapshot" ? "ADS-B Snapshot" : (data.source || "Live ADS-B"),
+    isCloudSync: sourceMode === "cloud",
+    source:
+      sourceMode === "snapshot"
+        ? "ADS-B Snapshot"
+        : sourceMode === "cloud"
+        ? (data.source || "Cloud ADS-B Sync")
+        : (data.source || "Live ADS-B"),
     timestamp: data.timestamp || new Date().toISOString(),
     counts: {
       total: all.length,

@@ -158,11 +158,14 @@ export default function WorldLiveCams({
     [mapInstance],
   );
 
+  const lastFlightFetchAtRef = useRef(0);
+
   // 异步加载全球实时航班（刷新时同步当前已选中航班的遥测坐标与高度）
-  const loadFlights = useCallback(async () => {
+  const loadFlights = useCallback(async (force = false) => {
     setIsFlightsLoading(true);
     try {
-      const data = await fetchFlightsData();
+      const data = await fetchFlightsData({ force: Boolean(force) });
+      lastFlightFetchAtRef.current = Date.now();
       if (data && data.all && data.all.length > 0) {
         setFlightsData(data);
         setSelectedFlight((prev) => {
@@ -178,18 +181,18 @@ export default function WorldLiveCams({
     }
   }, []);
 
-  // 仅在航班选项卡激活且页面处于前台可见时加载与轮询，避免后台和切页空跑
+  // 仅在航班选项卡激活且页面处于前台可见时加载与轮询（5 分钟节奏，配合 ETag 协商节省云端流量）
   useEffect(() => {
     if (activeModuleTab !== "aviation") return undefined;
-    loadFlights();
+    loadFlights(false);
     const interval = setInterval(() => {
       if (typeof document === "undefined" || document.visibilityState === "visible") {
-        loadFlights();
+        loadFlights(false);
       }
-    }, 60000);
+    }, 300000);
     const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        loadFlights();
+      if (document.visibilityState === "visible" && Date.now() - lastFlightFetchAtRef.current >= 300000) {
+        loadFlights(false);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -790,7 +793,7 @@ export default function WorldLiveCams({
             onSelectFlight={handleSelectFlight}
             isCollapsed={isSidebarCollapsed}
             onToggleCollapse={() => setIsSidebarCollapsed((v) => !v)}
-            onRefresh={loadFlights}
+            onRefresh={() => loadFlights(true)}
             isLoading={isFlightsLoading}
           />
         ) : (
@@ -858,6 +861,7 @@ export default function WorldLiveCams({
             routeData={flightRouteData}
             isRouteLoading={flightRouteLoading}
             isSnapshot={Boolean(flightsData.isSnapshot)}
+            isCloudSync={Boolean(flightsData.isCloudSync)}
             dataTimestamp={flightsData.timestamp}
             onClose={() => setSelectedFlight(null)}
             onLocate={handleLocateFlight}

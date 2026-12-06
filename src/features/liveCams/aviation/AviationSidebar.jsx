@@ -25,6 +25,7 @@ import {
   fetchAircraftDetail,
   resolveFlightSubLabel,
   getCachedAircraftDetail,
+  formatFlightSyncMeta,
 } from "../services/flightService";
 import { getCountryDisplayName } from "../utils/airports";
 
@@ -62,6 +63,15 @@ export default function AviationSidebar({
 
   const allList = flightsData?.all || [];
   const isInitialLoading = Boolean(isLoading && allList.length === 0);
+  const syncMeta = useMemo(
+    () =>
+      formatFlightSyncMeta(
+        flightsData?.timestamp,
+        Boolean(flightsData?.isSnapshot),
+        Boolean(flightsData?.isCloudSync),
+      ),
+    [flightsData?.timestamp, flightsData?.isSnapshot, flightsData?.isCloudSync],
+  );
 
   // 根据当前选中类别与多语言关键词过滤
   const filteredFlights = useMemo(() => {
@@ -244,6 +254,44 @@ export default function AviationSidebar({
             })}
           </div>
         </div>
+
+        {/* 数据新鲜度 / 云端同步时间提示（与全球实时卫星侧栏风格统一） */}
+        {!isInitialLoading && allList.length > 0 && (
+          <div
+            title={syncMeta.tooltip}
+            style={{
+              margin: "0 12px 8px",
+              padding: "6px 10px",
+              borderRadius: "8px",
+              fontSize: "11px",
+              lineHeight: 1.4,
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              background:
+                syncMeta.mode === "snapshot"
+                  ? "rgba(245, 158, 11, 0.14)"
+                  : "rgba(56, 189, 248, 0.10)",
+              border:
+                syncMeta.mode === "snapshot"
+                  ? "1px solid rgba(245, 158, 11, 0.35)"
+                  : "1px solid rgba(56, 189, 248, 0.22)",
+              color: "var(--livecam-text-muted)",
+            }}
+          >
+            <span
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: "50%",
+                flexShrink: 0,
+                backgroundColor:
+                  syncMeta.mode === "snapshot" ? "#f59e0b" : "#10b981",
+              }}
+            />
+            <span>{syncMeta.sidebarText}</span>
+          </div>
+        )}
 
         {/* 列表头部操作摘要栏：国家分组数量与一键全部展开/收起 */}
         <div className="livecam-group-summary-bar" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
