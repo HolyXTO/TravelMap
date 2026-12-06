@@ -410,11 +410,10 @@ async function fetchOpenSkyLive() {
         const json = await tokenRes.json();
         bearer = json?.access_token || "";
       } else {
-        console.log(`[OpenSky] Token HTTP ${tokenRes.status}`);
+        console.log(`[OpenSky] Token HTTP ${tokenRes.status}, falling back to anon check`);
       }
     } catch (err) {
       console.log(`[OpenSky] Token skipped (${err.message})`);
-      return [];
     }
   }
 
@@ -706,7 +705,29 @@ async function main() {
     console.log(`[SyncFlights] Wrote local output to ${outFile}`);
   }
 
-  await uploadToSupabaseStorage(jsonStr);
+  const uploadRes = await uploadToSupabaseStorage(jsonStr);
+
+  // 写入 GitHub Actions Job Summary，方便在网页端一眼查看每次同步概况
+  const summaryPath = (process.env.GITHUB_STEP_SUMMARY || "").trim();
+  if (summaryPath) {
+    const summaryMd = [
+      "### ✈️ 全球实时航班云端同步摘要",
+      "",
+      "| 指标 | 数值 |",
+      "| --- | --- |",
+      `| 同步时间 (UTC) | \`${payload.timestamp}\` |`,
+      `| 数据来源 | \`${dataSource}\` |`,
+      `| 航班总数 | **${total.toLocaleString()}** 架 |`,
+      `| 分类分布 | 民航 ${commercial.length.toLocaleString()} · 私人 ${privateFl.length.toLocaleString()} · 公务机 ${jets.length.toLocaleString()} · 军用 ${military.length.toLocaleString()} |`,
+      `| 覆盖国家 | ${countryCounter.size} 个（中国 ${countryCounter.get("China") || 0} 架） |`,
+      `| JSON 体积 | ${sizeKB} KB (${(sizeKB / 1024).toFixed(2)} MB) |`,
+      `| Supabase 上传 | ${uploadRes.uploaded ? `✅ 已覆盖更新 (\`${uploadRes.publicUrl}\`)` : `⚠️ 跳过 (${uploadRes.reason})`} |`,
+      "",
+    ].join("\n");
+    try {
+      fs.appendFileSync(summaryPath, summaryMd, "utf8");
+    } catch {}
+  }
 }
 
 main().catch((err) => {
