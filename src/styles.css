@@ -615,7 +615,8 @@ h2 {
   transition: opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1), transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-.comparison-metric:hover .comparison-diff-popover {
+.comparison-metric:hover .comparison-diff-popover,
+.metric-list-popover-host:hover .comparison-diff-popover {
   opacity: 1;
   transform: translateY(0);
   pointer-events: auto;
@@ -627,12 +628,24 @@ h2 {
   z-index: 20;
 }
 
-.comparison-metric {
+.comparison-metric,
+.metric-list-popover-host {
   isolation: isolate;
 }
 
-.comparison-metric:hover {
+.comparison-metric:hover,
+.metric-list-popover-host:hover {
   z-index: 6000;
+}
+
+/* 单人视图下省州/城市卡片的列表浮窗：避免被 .metric strong 的大号数字样式覆盖 */
+.metric-list-popover-host .comparison-diff-popover > strong,
+.metric-list-popover-host:hover .comparison-diff-popover > strong {
+  display: block;
+  color: #0f172a;
+  font-size: 0.84rem;
+  letter-spacing: 0;
+  line-height: 1.4;
 }
 
 .comparison-diff-popover > strong {
@@ -6586,7 +6599,10 @@ h2 {
 /* 鼠标悬停统计卡片弹出的浮窗中，Xiao 与 Tang 使用 Georgia 字体，并用高优先级选择器防止被 .metric strong 覆盖 */
 .comparison-metric .comparison-diff-popover,
 .comparison-metric .comparison-diff-popover strong,
-.comparison-metric .comparison-diff-popover span {
+.comparison-metric .comparison-diff-popover span,
+.metric-list-popover-host .comparison-diff-popover,
+.metric-list-popover-host .comparison-diff-popover strong,
+.metric-list-popover-host .comparison-diff-popover span {
   font-family: Georgia, var(--prophet-serif) !important;
 }
 

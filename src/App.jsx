@@ -2445,6 +2445,33 @@ function collectUniquePlacesForLevel(targetVisits, placeLookup, level) {
   return result;
 }
 
+// 与 calculateVisitStats 使用同一套层级解析，保证悬停清单数量与统计卡片数字完全一致
+function buildVisitedPlaceLists(targetVisits, placeLookup) {
+  const regions = new Map();
+  const domesticCities = new Map();
+  const internationalCities = new Map();
+  for (const visit of targetVisits) {
+    const chain = placeChain(visit.placeId, placeLookup);
+    const country = chain.find((place) => place.level === "country");
+    const region = chain.find((place) => place.level === "region");
+    const city = chain.find((place) => place.level === "city");
+    if (region && country?.id === "CHN") regions.set(region.mapId || region.id, region);
+    if (city) {
+      const target = country?.id === "CHN" ? domesticCities : internationalCities;
+      target.set(city.mapId || city.id, city);
+    }
+  }
+  const sortPlaces = (map) =>
+    Array.from(map.values()).sort((a, b) =>
+      displayPlaceName(a).localeCompare(displayPlaceName(b), "zh-CN"),
+    );
+  return {
+    regions: sortPlaces(regions),
+    domesticCities: sortPlaces(domesticCities),
+    internationalCities: sortPlaces(internationalCities),
+  };
+}
+
 function buildPlaceDifference(leftMap, rightMap) {
   const sortPlaces = (items) =>
     items.sort((a, b) => displayPlaceName(a).localeCompare(displayPlaceName(b), "zh-CN"));
@@ -3504,6 +3531,11 @@ function App() {
       displayCountryName(a).localeCompare(displayCountryName(b), "zh-CN"),
     );
   }, [filteredVisits, placeLookup]);
+
+  const visitedPlaceLists = useMemo(
+    () => buildVisitedPlaceLists(filteredVisits, placeLookup),
+    [filteredVisits, placeLookup],
+  );
 
   const selectedCountryId = useMemo(
     () => resolveMapIdForLevel(selectedPlaceId, "country", placeLookup) || "CHN",
@@ -4646,11 +4678,30 @@ function App() {
               }
               value={stats.countries}
             />
-            <Metric icon={<Layers3 />} label="去过中国省州" value={stats.regions} />
+            <Metric
+              icon={<Layers3 />}
+              label="去过中国省州"
+              popover={
+                <VisitedPlacesPopover
+                  groups={[{ title: "已去省州", items: visitedPlaceLists.regions }]}
+                />
+              }
+              popoverVariant="list"
+              value={stats.regions}
+            />
             <Metric
               detail={`国内 / 国际 ${stats.domesticCities} / ${stats.internationalCities}`}
               icon={<MapPinned />}
               label="去过城市"
+              popover={
+                <VisitedPlacesPopover
+                  groups={[
+                    { title: "国内城市", items: visitedPlaceLists.domesticCities },
+                    { title: "国际城市", items: visitedPlaceLists.internationalCities },
+                  ]}
+                />
+              }
+              popoverVariant="list"
               value={stats.cities}
             />
           </>
@@ -8256,9 +8307,9 @@ function DotWorldJourneyMap({ arcs, points, worldDots }) {
   );
 }
 
-function Metric({ detail, icon, label, popover, value }) {
+function Metric({ detail, icon, label, popover, popoverVariant, value }) {
   return (
-    <article className="metric">
+    <article className={`metric${popoverVariant === "list" ? " metric-list-popover-host" : ""}`}>
       <span>{icon}</span>
       <div>
         <p>{label}</p>
@@ -8315,6 +8366,28 @@ function ComparisonDiffPopover({ diff, leftLabel, rightLabel, type }) {
       {renderItems(diff.leftOnly)}
       <strong>{rightLabel} 多去</strong>
       {renderItems(diff.rightOnly)}
+    </div>
+  );
+}
+
+// 单人视图下，悬停省州 / 城市统计卡片时展示已去清单（样式与双人对比的「多去」浮窗一致）
+function VisitedPlacesPopover({ groups }) {
+  const visibleGroups = groups.filter((group) => group.items.length > 0);
+  if (visibleGroups.length === 0) return null;
+  return (
+    <div className="comparison-diff-popover">
+      {visibleGroups.map((group) => (
+        <React.Fragment key={group.title}>
+          <strong>
+            {group.title} {group.items.length}
+          </strong>
+          <div className="diff-text-list">
+            {group.items.map((place) => (
+              <span key={place.mapId || place.id}>{displayPlaceName(place)}</span>
+            ))}
+          </div>
+        </React.Fragment>
+      ))}
     </div>
   );
 }
