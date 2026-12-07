@@ -379,6 +379,7 @@ export function formatFlightSyncMeta(timestamp, isSnapshot = false, isCloudSync 
 
   let shortTime = "";
   let fullTime = "";
+  let utcText = "";
   let relativeText = "";
 
   if (valid) {
@@ -393,6 +394,7 @@ export function formatFlightSyncMeta(timestamp, isSnapshot = false, isCloudSync 
 
     shortTime = isSameDay ? hhmm : `${mmdd} ${hhmm}`;
     fullTime = `${dt.getFullYear()}-${mmdd} ${hhmm}`;
+    utcText = dt.toUTCString().replace("GMT", "UTC");
 
     if (diffMin < 2) relativeText = "刚刚";
     else if (diffMin < 60) relativeText = `${diffMin} 分钟前`;
@@ -405,7 +407,8 @@ export function formatFlightSyncMeta(timestamp, isSnapshot = false, isCloudSync 
       mode: "snapshot",
       badgeText: "SNAPSHOT",
       sidebarText: valid ? `离线快照 · ${fullTime}` : "离线快照",
-      tooltip: valid ? `当前为离线静态快照 (${fullTime})` : "当前为离线静态快照",
+      statusBarText: utcText ? `离线快照 · ${utcText}` : "离线快照",
+      tooltip: valid ? `当前为离线静态快照 (本地时间 ${fullTime})` : "当前为离线静态快照",
     };
   }
 
@@ -416,8 +419,9 @@ export function formatFlightSyncMeta(timestamp, isSnapshot = false, isCloudSync 
       sidebarText: valid
         ? `云端同步 · ${shortTime}（${relativeText}）`
         : "云端定时同步",
+      statusBarText: utcText ? `云端同步 · ${utcText}` : "云端同步",
       tooltip: valid
-        ? `全球 ADS-B 云端定时同步（更新于 ${fullTime}，每 2 小时自动刷新）`
+        ? `全球 ADS-B 云端定时同步（本地时间 ${fullTime}，每 2 小时自动刷新）`
         : "全球 ADS-B 云端定时同步（每 2 小时自动刷新）",
     };
   }
@@ -426,7 +430,8 @@ export function formatFlightSyncMeta(timestamp, isSnapshot = false, isCloudSync 
     mode: "live",
     badgeText: "1090ES SYNC",
     sidebarText: valid ? `实时 ADS-B · ${shortTime}` : "实时 ADS-B",
-    tooltip: valid ? `实时 1090ES ADS-B 遥测 (${fullTime})` : "实时 1090ES ADS-B 遥测",
+    statusBarText: utcText ? `实时 ADS-B · ${utcText}` : "实时 ADS-B",
+    tooltip: valid ? `实时 1090ES ADS-B 遥测 (本地时间 ${fullTime})` : "实时 1090ES ADS-B 遥测",
   };
 }
 

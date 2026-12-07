@@ -1,11 +1,11 @@
 /**
- * TravelMap Live World Cloudflare Worker Proxy (v2)
+ * TravelMap Live World Cloudflare Worker Proxy (v2.1)
  *
- * 免费 Cloudflare Workers 反代服务（零外部依赖，单文件可直接粘贴到 Cloudflare 在线编辑器部署，
+ * 免费 Cloudflare Workers 反代 + 精准定时调度服务（零外部依赖，单文件可直接粘贴到 Cloudflare 在线编辑器部署，
  * 或使用同目录 wrangler.toml 执行 `npx wrangler deploy` 一键部署）。
  *
  * 支持路由：
- *   GET /health                                        健康检查（同时汇报是否已配置 OpenSky OAuth2 凭据）
+ *   GET /health                                        健康检查（同时汇报 OpenSky OAuth2 与 GitHub Cron 配置状态）
  *   GET /api/raw/opensky                               OpenSky 全球民航实时坐标 (缓存 180s；支持免费 OAuth2 凭据防机房屏蔽)
  *   GET /api/raw/adsbfi-mil                            全球军用航空实时坐标 (主源 api.adsb.lol，备源 opendata.adsb.fi，缓存 60s)
  *   GET /api/raw/adsb-point?lat=..&lon=..&dist=250     指定空域 250 海里实时航班 (api.adsb.lol，缓存 30s)
@@ -13,9 +13,11 @@
  *   GET /api/flight-route?callsign=xxxxxx              ADSBDB 航线反查 (缓存 3600s)
  *   GET /api/cctv/texas/snapshot?district=..&id=..     德州 TxDOT 路况实时 JPEG 转码 (缓存 15s)
  *   GET /api/raw/celestrak?group=active                CelesTrak GP 轨道要素 CSV 备用代理 (缓存 7200s + 15m 退避)
+ *   CRON scheduled()                                   每 2 小时精准触发 GitHub Actions sync-live-flights.yml 同步全球航班
  *
  * 可选环境变量（Cloudflare Worker → Settings → Variables and Secrets）：
- *   OPENSKY_CLIENT_ID      OpenSky 免费账号 OAuth2 Client ID（配置后可穿透机房匿名限流，拉取全量 11,000+ 实时民航）
+ *   GITHUB_PAT             GitHub 细粒度 Token（仅需 TravelMap 仓库的 Actions: Read and write），用于 Cron 精准唤醒航班同步
+ *   OPENSKY_CLIENT_ID      OpenSky 免费账号 OAuth2 Client ID
  *   OPENSKY_CLIENT_SECRET  OpenSky 免费账号 OAuth2 Client Secret
  *   ALLOWED_ORIGIN         默认 "*"，可按需限制为 "https://holyxto.github.io"
  */
@@ -304,7 +306,61 @@ async function handleTexasCctv(url, env) {
   }
 }
 
+async function triggerFlightSyncWorkflow(env) {
+  const token = env?.GITHUB_PAT ? String(env.GITHUB_PAT).trim() : "";
+  if (!token) {
+    return { ok: false, reason: "GITHUB_PAT not configured" };
+  }
+  const owner = (env?.GITHUB_OWNER && String(env.GITHUB_OWNER).trim()) || "HolyXTO";
+  const repo = (env?.GITHUB_REPO && String(env.GITHUB_REPO).trim()) || "TravelMap";
+  const workflowFile =
+    (env?.GITHUB_WORKFLOW_FILE && String(env.GITHUB_WORKFLOW_FILE).trim()) ||
+    "sync-live-flights.yml";
+  const ref = (env?.GITHUB_REF && String(env.GITHUB_REF).trim()) || "main";
+
+  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+    repo,
+  )}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ ref }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.status === 204 || res.ok) {
+      return { ok: true, status: res.status, workflow: `${owner}/${repo}/${workflowFile}` };
+    }
+    const detail = (await res.text().catch(() => "")).slice(0, 200);
+    return { ok: false, status: res.status, detail };
+  } catch (err) {
+    clearTimeout(timer);
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
 export default {
+  async scheduled(event, env, ctx) {
+    const task = triggerFlightSyncWorkflow(env).then((res) => {
+      console.log("[FlightCron]", event?.cron || "manual", JSON.stringify(res));
+    });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
+  },
+
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(env) });
@@ -319,9 +375,10 @@ export default {
     if (pathname === "/" || pathname === "/health") {
       return jsonResponse(env, {
         ok: true,
-        version: "2.0",
+        version: "2.1",
         service: "travelmap-live-proxy",
         openSkyOAuthConfigured: Boolean(env?.OPENSKY_CLIENT_ID && env?.OPENSKY_CLIENT_SECRET),
+        githubCronConfigured: Boolean(env?.GITHUB_PAT),
         timestamp: new Date().toISOString(),
         routes: [
           "/api/raw/opensky",

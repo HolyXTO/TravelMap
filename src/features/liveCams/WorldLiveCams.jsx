@@ -893,6 +893,11 @@ export default function WorldLiveCams({
           baseMapType={baseMapType}
           activeModuleTab={activeModuleTab}
           flightCount={flightsData.total}
+          flightSyncInfo={{
+            timestamp: flightsData.timestamp,
+            isSnapshot: Boolean(flightsData.isSnapshot),
+            isCloudSync: Boolean(flightsData.isCloudSync),
+          }}
           satelliteCount={satState.validCount || satState.catalog?.totalCount || 0}
         />
       </div>

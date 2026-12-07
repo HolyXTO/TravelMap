@@ -7,6 +7,7 @@
  */
 import React, { useState, useEffect } from "react";
 import { Compass, Eye, Clock, Layers } from "lucide-react";
+import { formatFlightSyncMeta } from "./services/flightService";
 
 export default function LiveCamsStatusBar({
   map,
@@ -16,6 +17,7 @@ export default function LiveCamsStatusBar({
   baseMapType = "dark",
   activeModuleTab = "cameras",
   flightCount = 0,
+  flightSyncInfo = null,
   satelliteCount = 0,
 }) {
   const [coords, setCoords] = useState(centerCoords);
@@ -60,6 +62,16 @@ export default function LiveCamsStatusBar({
     return () => clearInterval(timer);
   }, []);
 
+  const showFlightSyncInClockSlot =
+    activeModuleTab === "aviation" && flightCount > 0 && Boolean(flightSyncInfo?.timestamp);
+  const flightSyncMeta = showFlightSyncInClockSlot
+    ? formatFlightSyncMeta(
+        flightSyncInfo.timestamp,
+        Boolean(flightSyncInfo.isSnapshot),
+        Boolean(flightSyncInfo.isCloudSync),
+      )
+    : null;
+
   const latStr = `${Math.abs(coords.lat).toFixed(2)}°${coords.lat >= 0 ? "N" : "S"}`;
   const lngStr = `${Math.abs(coords.lng).toFixed(2)}°${coords.lng >= 0 ? "E" : "W"}`;
 
@@ -93,10 +105,28 @@ export default function LiveCamsStatusBar({
       </div>
 
       <div className="livecam-status-right">
-        <div className="livecam-status-item">
-          <Clock size={13} />
-          <span>{utcTime}</span>
-        </div>
+        {flightSyncMeta ? (
+          <div className="livecam-status-item" title={flightSyncMeta.tooltip}>
+            <span
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: "50%",
+                backgroundColor:
+                  flightSyncMeta.mode === "snapshot" ? "#f59e0b" : "#10b981",
+                display: "inline-block",
+                marginRight: 2,
+              }}
+            />
+            <Clock size={13} />
+            <span>{flightSyncMeta.statusBarText}</span>
+          </div>
+        ) : (
+          <div className="livecam-status-item">
+            <Clock size={13} />
+            <span>{utcTime}</span>
+          </div>
+        )}
         <div className="livecam-status-item" style={{ opacity: 0.65 }}>
           <span>© CARTO / OSM / Open Data</span>
         </div>

@@ -2,3 +2,6 @@ name = "travelmap-proxy"
 main = "worker.js"
 compatibility_date = "2025-11-01"
 workers_dev = true
+
+[triggers]
+crons = ["17 */2 * * *"]
