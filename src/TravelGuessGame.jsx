@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import {
@@ -10,6 +10,7 @@ import {
   ZoomIn,
   ZoomOut,
   Globe,
+  Globe2,
   Compass,
   Award,
   ArrowRight,
@@ -28,6 +29,71 @@ import {
 import gameData from "./data/guessGameData.json";
 import initialLeaderboards from "./data/initialLeaderboards.json";
 import { supabase } from "./lib/supabase";
+
+const StreetViewViewer = lazy(() => import("./components/StreetViewViewer"));
+
+// 缓存动态加载的纯 Wikimedia Commons 360° 题库（绝不包含个人照片库与本地 19 题离线包）
+let cachedWikimediaQuestions = null;
+
+function isWikimediaDomestic(q) {
+  if (q.isDomestic !== undefined) return Boolean(q.isDomestic);
+  if (
+    q.country === "中国" ||
+    q.countryName === "中国" ||
+    q.countryCode === "CHN" ||
+    q.countryCode === "HKG" ||
+    q.countryCode === "TWN" ||
+    q.region === "domestic"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function loadWikimediaCatalogQuestions() {
+  if (cachedWikimediaQuestions) return cachedWikimediaQuestions;
+  const mod = await import("./data/streetViewCatalog.json");
+  const rawList = Array.isArray(mod.default) ? mod.default : [];
+  const normalized = [];
+  for (const q of rawList) {
+    if (!q || !q.id || !q.panoUrl) continue;
+    const lat = Number(q.lat);
+    const lng = Number(q.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    const domestic = isWikimediaDomestic(q);
+    const countryName = q.countryName || q.country || "未知地区";
+    const rawCity = q.cityName || q.city || "";
+    const cityName = rawCity && rawCity !== "中华人民共和国" ? rawCity : countryName;
+    normalized.push({
+      id: q.id,
+      region: domestic ? "domestic" : "foreign",
+      countryName,
+      cityName,
+      cityId: `${q.countryCode || countryName}_${cityName}`,
+      exactLat: lat,
+      exactLng: lng,
+      center: [lng, lat],
+      photoUrl: q.panoUrl,
+      photoUrlHd: q.panoUrl,
+      panoUrl: q.panoUrl,
+      initialHeading: Number.isFinite(Number(q.initialHeading)) ? Number(q.initialHeading) : 0,
+      description: q.description || "",
+      shootTime: null,
+      altitude: null,
+      originalFileName: q.id,
+    });
+  }
+  cachedWikimediaQuestions = normalized;
+  return normalized;
+}
+
+// 复盘小卡片使用 Wikimedia 轻量缩略图以提速加载，失败时由 onError 回退原图
+function getReviewThumbUrl(url) {
+  if (typeof url === "string" && url.includes("thumb.wikimedia.org") && url.includes("/3840px-")) {
+    return url.replace("/3840px-", "/640px-");
+  }
+  return url;
+}
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -219,6 +285,7 @@ function fisherYatesShuffle(arr) {
 // Session-level unplayed deck management for strictly equal photo probability and zero repetition
 const DECK_STORAGE_VERSION = "v12_";
 const DECK_STORAGE_KEY_PREFIX = `travel_guess_deck_${DECK_STORAGE_VERSION}`;
+const WIKIMEDIA_DECK_STORAGE_PREFIX = "travel_guess_wikimedia_deck_v1_";
 
 // Purge any stale deck caches from older versions (v1, v2, ..., v10, etc.)
 function cleanupStaleDecks() {
@@ -236,7 +303,7 @@ function cleanupStaleDecks() {
   }
 }
 
-function getOrInitDeck(category, allQuestions) {
+function getOrInitDeck(category, allQuestions, deckPrefix = DECK_STORAGE_KEY_PREFIX) {
   cleanupStaleDecks();
 
   let pool = allQuestions;
@@ -248,7 +315,7 @@ function getOrInitDeck(category, allQuestions) {
 
   const poolIds = pool.map((q) => q.id);
   const poolIdSet = new Set(poolIds);
-  const storageKey = `${DECK_STORAGE_KEY_PREFIX}${category}_${pool.length}`;
+  const storageKey = `${deckPrefix}${category}_${pool.length}`;
 
   // Try reading from sessionStorage
   try {
@@ -276,7 +343,7 @@ function getOrInitDeck(category, allQuestions) {
 }
 
 // Draw 10 questions with strict equal probability, continuous replenishing deck cycle, and city diversity
-function generateRoundQuestions(category, allQuestions) {
+function generateRoundQuestions(category, allQuestions, deckPrefix = DECK_STORAGE_KEY_PREFIX) {
   let pool = allQuestions;
   if (category === "domestic") {
     pool = allQuestions.filter((q) => q.region === "domestic");
@@ -286,9 +353,9 @@ function generateRoundQuestions(category, allQuestions) {
 
   const poolIds = pool.map((q) => q.id);
   const questionMap = new Map(pool.map((q) => [q.id, q]));
-  const storageKey = `${DECK_STORAGE_KEY_PREFIX}${category}_${pool.length}`;
+  const storageKey = `${deckPrefix}${category}_${pool.length}`;
 
-  let deck = getOrInitDeck(category, allQuestions);
+  let deck = getOrInitDeck(category, allQuestions, deckPrefix);
 
   // If remaining cards in deck are fewer than 10, continuously replenish by appending a newly shuffled cycle
   // (Zero cards discarded: every single photo in the pool is played before repeating)
@@ -645,7 +712,12 @@ function createTargetPinIcon(cityName) {
 // Leaderboard & Player Storage Management (Rankings)
 // =========================================================================
 const LEADERBOARDS_STORAGE_KEY = "travel_guess_leaderboards_v2";
+const WIKIMEDIA_LEADERBOARDS_STORAGE_KEY = "travel_guess_wikimedia_leaderboards_v1";
 const PLAYER_NAME_STORAGE_KEY = "travel_guess_player_name_v2";
+
+function getLeaderboardStorageKey(mode = "photo") {
+  return mode === "wikimedia" ? WIKIMEDIA_LEADERBOARDS_STORAGE_KEY : LEADERBOARDS_STORAGE_KEY;
+}
 
 const IGNORED_LEADERBOARD_RECORD_IDS = new Set([
   "rec-1792565086300-nngfx",
@@ -693,10 +765,10 @@ function mergeAllBoards(b1, b2) {
   };
 }
 
-async function fetchCloudLeaderboards() {
+async function fetchCloudLeaderboards(mode = "photo") {
   if (!supabase) return null;
   try {
-    const { data, error } = await supabase
+    let query = supabase
       .from("travel_guess_leaderboards")
       .select("*")
       .order("score", { ascending: false })
@@ -704,12 +776,21 @@ async function fetchCloudLeaderboards() {
       .order("date", { ascending: false })
       .limit(2000);
 
+    if (mode === "wikimedia") {
+      query = query.like("id", "wiki-%");
+    }
+
+    const { data, error } = await query;
+
     if (error || !Array.isArray(data)) {
       return null;
     }
 
     const grouped = { global: [], domestic: [], foreign: [] };
     for (const row of data) {
+      const isWikiRow = Boolean(row.id && row.id.startsWith("wiki-"));
+      if (mode === "wikimedia" && !isWikiRow) continue;
+      if (mode !== "wikimedia" && isWikiRow) continue;
       if (
         !row.id ||
         row.id.startsWith("test-") ||
@@ -772,20 +853,24 @@ async function uploadRecordToCloud(record) {
   }
 }
 
-function loadStoredLeaderboards() {
-  const fallback = {
-    global: Array.isArray(initialLeaderboards?.global) ? initialLeaderboards.global : [],
-    domestic: Array.isArray(initialLeaderboards?.domestic) ? initialLeaderboards.domestic : [],
-    foreign: Array.isArray(initialLeaderboards?.foreign) ? initialLeaderboards.foreign : [],
-  };
+function loadStoredLeaderboards(mode = "photo") {
+  const storageKey = getLeaderboardStorageKey(mode);
+  const fallback =
+    mode === "wikimedia"
+      ? { global: [], domestic: [], foreign: [] }
+      : {
+          global: Array.isArray(initialLeaderboards?.global) ? initialLeaderboards.global : [],
+          domestic: Array.isArray(initialLeaderboards?.domestic) ? initialLeaderboards.domestic : [],
+          foreign: Array.isArray(initialLeaderboards?.foreign) ? initialLeaderboards.foreign : [],
+        };
 
   try {
-    const raw = localStorage.getItem(LEADERBOARDS_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (raw) {
       const parsed = JSON.parse(raw);
       const cleaned = mergeAllBoards(parsed, fallback);
       try {
-        localStorage.setItem(LEADERBOARDS_STORAGE_KEY, JSON.stringify(cleaned));
+        localStorage.setItem(storageKey, JSON.stringify(cleaned));
       } catch (err) {}
       return cleaned;
     }
@@ -794,14 +879,14 @@ function loadStoredLeaderboards() {
   return fallback;
 }
 
-function saveStoredLeaderboards(data) {
+function saveStoredLeaderboards(data, mode = "photo") {
   try {
-    localStorage.setItem(LEADERBOARDS_STORAGE_KEY, JSON.stringify(data));
+    localStorage.setItem(getLeaderboardStorageKey(mode), JSON.stringify(data));
   } catch (e) {}
 }
 
-function checkAndInsertLeaderboard(category, newRecord) {
-  const allBoards = loadStoredLeaderboards();
+function checkAndInsertLeaderboard(category, newRecord, mode = "photo") {
+  const allBoards = loadStoredLeaderboards(mode);
   const list = allBoards[category] || [];
 
   const filtered = list.filter((r) => r.id !== newRecord.id);
@@ -818,7 +903,7 @@ function checkAndInsertLeaderboard(category, newRecord) {
   const totalCount = combined.length;
 
   allBoards[category] = combined;
-  saveStoredLeaderboards(allBoards);
+  saveStoredLeaderboards(allBoards, mode);
 
   return { qualified: true, rank, totalCount, updatedBoards: allBoards };
 }
@@ -826,13 +911,51 @@ function checkAndInsertLeaderboard(category, newRecord) {
 // =========================================================================
 // Main TravelGuessGame Component - GeoGuessr Style Pin-Drop Gameplay
 // =========================================================================
-export default function TravelGuessGame() {
+export default function TravelGuessGame({ mode = "photo" }) {
+  const isWikimedia = mode === "wikimedia";
+  const deckPrefix = isWikimedia ? WIKIMEDIA_DECK_STORAGE_PREFIX : DECK_STORAGE_KEY_PREFIX;
+
   const [activeCategory, setActiveCategory] = useState("global");
   const [gameState, setGameState] = useState("idle"); // "idle" | "playing" | "finished"
+  const [wikimediaQuestions, setWikimediaQuestions] = useState(() => cachedWikimediaQuestions || []);
+  const [isCatalogLoading, setIsCatalogLoading] = useState(
+    () => isWikimedia && !cachedWikimediaQuestions
+  );
+
+  // Wikimedia 模式按需加载纯 Wikimedia Commons 开源全景题库（不含个人照片库与本地 19 题）
+  useEffect(() => {
+    if (!isWikimedia) return undefined;
+    let cancelled = false;
+    if (cachedWikimediaQuestions) {
+      setWikimediaQuestions(cachedWikimediaQuestions);
+      setIsCatalogLoading(false);
+      return undefined;
+    }
+    setIsCatalogLoading(true);
+    loadWikimediaCatalogQuestions()
+      .then((list) => {
+        if (!cancelled) {
+          setWikimediaQuestions(list);
+          setIsCatalogLoading(false);
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to load Wikimedia Commons catalog:", err);
+        if (!cancelled) setIsCatalogLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isWikimedia]);
+
+  const activeQuestionPool = useMemo(() => {
+    if (isWikimedia) return wikimediaQuestions;
+    return gameData.questions || [];
+  }, [isWikimedia, wikimediaQuestions]);
 
   // Question counts by category for UI badges and tabs
   const categoryCounts = useMemo(() => {
-    const all = gameData.questions || [];
+    const all = activeQuestionPool;
     let domestic = 0;
     let foreign = 0;
     for (const q of all) {
@@ -844,7 +967,7 @@ export default function TravelGuessGame() {
       domestic,
       foreign,
     };
-  }, []);
+  }, [activeQuestionPool]);
 
   const [roundQuestions, setRoundQuestions] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -862,12 +985,12 @@ export default function TravelGuessGame() {
   const [isLeaderboardOpen, setIsLeaderboardOpen] = useState(false);
   const [selectedLeaderboardCat, setSelectedLeaderboardCat] = useState("global");
   const [selectedMatchDetail, setSelectedMatchDetail] = useState(null);
-  const [leaderboards, setLeaderboards] = useState(() => loadStoredLeaderboards());
+  const [leaderboards, setLeaderboards] = useState(() => loadStoredLeaderboards(mode));
   const [newRankAchieved, setNewRankAchieved] = useState(null);
 
   // Asynchronously synchronize leaderboards with Supabase cloud
   const syncWithCloud = useCallback(async () => {
-    const cloudBoards = await fetchCloudLeaderboards();
+    const cloudBoards = await fetchCloudLeaderboards(mode);
     if (!cloudBoards) return;
 
     const cloudIdSet = new Set();
@@ -877,10 +1000,10 @@ export default function TravelGuessGame() {
       }
     }
 
-    const localBeforeMerge = loadStoredLeaderboards();
+    const localBeforeMerge = loadStoredLeaderboards(mode);
     setLeaderboards((prev) => {
       const merged = mergeAllBoards(prev, cloudBoards);
-      saveStoredLeaderboards(merged);
+      saveStoredLeaderboards(merged, mode);
       return merged;
     });
 
@@ -894,7 +1017,7 @@ export default function TravelGuessGame() {
         }
       }
     } catch (e) {}
-  }, []);
+  }, [mode]);
 
   useEffect(() => {
     syncWithCloud();
@@ -942,7 +1065,9 @@ export default function TravelGuessGame() {
   // Start new game round
   const startNewGame = useCallback(
     (category = activeCategory) => {
-      const questions = generateRoundQuestions(category, gameData.questions);
+      if (!activeQuestionPool.length) return;
+      const questions = generateRoundQuestions(category, activeQuestionPool, deckPrefix);
+      if (!questions.length) return;
       setRoundQuestions(questions);
       setCurrentIndex(0);
       setGuessPin(null);
@@ -963,7 +1088,7 @@ export default function TravelGuessGame() {
         mapInstanceRef.current.setView(center, zoom, { animate: false });
       }
     },
-    [activeCategory, getCategoryDefaultView]
+    [activeCategory, activeQuestionPool, deckPrefix, getCategoryDefaultView]
   );
 
   // Initialize Leaflet Map once when entering "playing" state
@@ -1217,7 +1342,7 @@ export default function TravelGuessGame() {
       const avgD = dists.length > 0 ? dists.reduce((a, b) => a + b, 0) / dists.length : 0;
 
       const record = {
-        id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `${isWikimedia ? "wiki" : "rec"}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         playerName: (playerName || "").trim() || "旅行探险家",
         score: score,
         category: activeCategory,
@@ -1227,7 +1352,7 @@ export default function TravelGuessGame() {
         history: [...history],
       };
 
-      const res = checkAndInsertLeaderboard(activeCategory, record);
+      const res = checkAndInsertLeaderboard(activeCategory, record, mode);
       setNewRankAchieved({
         rank: res.rank,
         total: res.totalCount,
@@ -1237,11 +1362,11 @@ export default function TravelGuessGame() {
 
       // Asynchronously upload record to Supabase cloud and re-sync
       uploadRecordToCloud(record).then(async () => {
-        const cloud = await fetchCloudLeaderboards();
+        const cloud = await fetchCloudLeaderboards(mode);
         if (cloud) {
           setLeaderboards((prev) => {
             const merged = mergeAllBoards(prev, cloud);
-            saveStoredLeaderboards(merged);
+            saveStoredLeaderboards(merged, mode);
             const cloudList = merged[activeCategory] || [];
             const cloudRank = cloudList.findIndex((r) => r.id === record.id) + 1;
             if (cloudRank > 0) {
@@ -1298,19 +1423,32 @@ export default function TravelGuessGame() {
     : null;
 
   return (
-    <section className="travel-game-section" id="travel-guess-section">
+    <section
+      className="travel-game-section"
+      id={isWikimedia ? "wikimedia-guess-section" : "travel-guess-section"}
+    >
       {/* 顶部标题栏与题库选择 */}
       <div className="travel-game-header-row">
         <div className="travel-game-title-group">
           <h2 className="notes-hero-title">
-            <Compass className="notes-hero-icon" size={24} />
-            <span className="game-hero-brand-text">GEO GUESS</span>
-            <span className="notes-title-sub">旅行图寻 · 经纬探索</span>
+            {isWikimedia ? (
+              <Globe2 className="notes-hero-icon" size={24} />
+            ) : (
+              <Compass className="notes-hero-icon" size={24} />
+            )}
+            <span className="game-hero-brand-text">
+              {isWikimedia ? "WIKIMEDIA GUESS" : "GEO GUESS"}
+            </span>
+            <span className="notes-title-sub">
+              {isWikimedia ? "Wikimedia 图寻 · 全球 360° 街景探索" : "旅行图寻 · 经纬探索"}
+            </span>
           </h2>
           <p className="travel-game-subtitle">
             <Sparkles size={16} className="game-sub-icon" />
             <span>
-              根据真实旅拍照片探索地理细节，在世界地图自由插旗测距，单题最高 5,000 分
+              {isWikimedia
+                ? "基于 Wikimedia Commons 开源 360° 全景图库，自由环视插旗测距，单题最高 5,000 分"
+                : "根据真实旅拍照片探索地理细节，在世界地图自由插旗测距，单题最高 5,000 分"}
             </span>
           </p>
         </div>
@@ -1387,11 +1525,17 @@ export default function TravelGuessGame() {
             <div className="game-welcome-content">
               <div className="game-welcome-badge">
                 <Globe size={15} />
-                <span>GeoGuessr 经典自由插旗玩法</span>
+                <span>
+                  {isWikimedia
+                    ? "Wikimedia Commons 开源 360° 全景图库"
+                    : "GeoGuessr 经典自由插旗玩法"}
+                </span>
               </div>
-              <h3>欢迎来到旅行图寻世界！</h3>
+              <h3>{isWikimedia ? "欢迎来到 Wikimedia 图寻世界！" : "欢迎来到旅行图寻世界！"}</h3>
               <p className="game-welcome-desc">
-                从真实旅程中精选千余张实景照片。考验观察力与地理直觉的时刻到了——仔细观察照片中的细节并猜测位置，在地图上插下您的图钉，挑战 50,000 分大满贯！
+                {isWikimedia
+                  ? "收录来自 Wikimedia Commons 的 6000+ 幅开源 360° 全景街景。自由拖拽环视周边建筑、路牌与自然地貌，在地图上插下您的图钉，挑战 50,000 分大满贯！"
+                  : "从真实旅程中精选千余张实景照片。考验观察力与地理直觉的时刻到了——仔细观察照片中的细节并猜测位置，在地图上插下您的图钉，挑战 50,000 分大满贯！"}
               </p>
 
               {/* 玩家昵称输入设置区 */}
@@ -1432,8 +1576,14 @@ export default function TravelGuessGame() {
                 <div className="game-rule-item">
                   <div className="rule-icon-box">1</div>
                   <div>
-                    <strong>自由观察实景图片</strong>
-                    <p>鼠标放在照片上滑动滚轮放大细节，判断照片所在拍摄位置。</p>
+                    <strong>
+                      {isWikimedia ? "360° 自由环视全景街景" : "自由观察实景图片"}
+                    </strong>
+                    <p>
+                      {isWikimedia
+                        ? "按住鼠标拖拽全方位环视，滑动滚轮缩放观察路牌、建筑与地貌特征。"
+                        : "鼠标放在照片上滑动滚轮放大细节，判断照片所在拍摄位置。"}
+                    </p>
                   </div>
                 </div>
                 <div className="game-rule-item">
@@ -1455,11 +1605,16 @@ export default function TravelGuessGame() {
               <div className="game-welcome-actions">
                 <button
                   type="button"
-                  className="game-primary-btn start-btn"
+                  className={`game-primary-btn start-btn ${
+                    isCatalogLoading || !activeQuestionPool.length ? "disabled" : ""
+                  }`}
+                  disabled={isCatalogLoading || !activeQuestionPool.length}
                   onClick={() => startNewGame()}
                 >
-                  <Compass size={18} />
-                  以「{playerName || "旅行探险家"}」开始挑战 (10 题)
+                  {isWikimedia ? <Globe2 size={18} /> : <Compass size={18} />}
+                  {isCatalogLoading
+                    ? "正在加载 Wikimedia Commons 题库..."
+                    : `以「${playerName || "旅行探险家"}」开始挑战 (10 题)`}
                 </button>
               </div>
             </div>
@@ -1509,15 +1664,35 @@ export default function TravelGuessGame() {
               </div>
             </div>
 
-            {/* 核心分栏区域：左侧滚轮缩放照片，右侧 GeoGuessr 自由插旗地图 */}
+            {/* 核心分栏区域：左侧照片/360°全景视口，右侧 GeoGuessr 自由插旗地图 */}
             <div className="game-arena-split">
-              {/* 左侧：可滚轮放大与拖拽的交互照片 */}
+              {/* 左侧：可滚轮放大与拖拽的交互照片 或 360° 全景街景 */}
               <div className="game-photo-panel">
-                <InteractivePhotoZoomer
-                  photoUrl={currentQuestion.photoUrl}
-                  photoUrlHd={currentQuestion.photoUrlHd}
-                  alt="旅行图寻线索照片"
-                />
+                {isWikimedia ? (
+                  <div className="game-photo-viewport wikimedia-pano-viewport">
+                    <Suspense
+                      fallback={
+                        <div className="streetview-loading-skeleton">
+                          <div className="streetview-spinner-ring" />
+                          <div className="streetview-loading-title">正在初始化 360° 全景引擎...</div>
+                        </div>
+                      }
+                    >
+                      <StreetViewViewer
+                        key={currentQuestion.id}
+                        panoUrl={currentQuestion.panoUrl}
+                        initialHeading={currentQuestion.initialHeading || 0}
+                        className="wikimedia-guess-pano-viewer"
+                      />
+                    </Suspense>
+                  </div>
+                ) : (
+                  <InteractivePhotoZoomer
+                    photoUrl={currentQuestion.photoUrl}
+                    photoUrlHd={currentQuestion.photoUrlHd}
+                    alt="旅行图寻线索照片"
+                  />
+                )}
 
                 {/* 照片下方操作与反馈栏 */}
                 <div className="game-control-deck">
@@ -1810,9 +1985,14 @@ export default function TravelGuessGame() {
                     >
                       <div className="review-card-thumb">
                         <img
-                          src={item.photoUrl}
+                          src={getReviewThumbUrl(item.photoUrl)}
                           alt={`第 ${idx + 1} 题照片`}
                           loading="lazy"
+                          onError={(e) => {
+                            if (item.photoUrl && e.currentTarget.src !== item.photoUrl) {
+                              e.currentTarget.src = item.photoUrl;
+                            }
+                          }}
                         />
                       </div>
                       <div className="review-card-info">
@@ -1888,9 +2068,13 @@ export default function TravelGuessGame() {
                   <Trophy size={22} />
                 </div>
                 <div>
-                  <h3 className="modal-headline">荣耀排行榜</h3>
+                  <h3 className="modal-headline">
+                    {isWikimedia ? "Wikimedia 图寻荣耀排行榜" : "荣耀排行榜"}
+                  </h3>
                   <p className="modal-subtext">
-                    全网玩家历史战绩总榜 · 支持点击任意纪录查看该局对局实景复盘
+                    {isWikimedia
+                      ? "Wikimedia Commons 开源全景题库战绩总榜 · 支持点击任意纪录查看该局 10 题复盘"
+                      : "全网玩家历史战绩总榜 · 支持点击任意纪录查看该局对局实景复盘"}
                   </p>
                 </div>
               </div>
@@ -2063,9 +2247,14 @@ export default function TravelGuessGame() {
                         <div key={idx} className={`review-card ${fInfo.status}`}>
                           <div className="review-card-thumb">
                             <img
-                              src={item.photoUrl}
+                              src={getReviewThumbUrl(item.photoUrl)}
                               alt={`第 ${idx + 1} 题照片`}
                               loading="lazy"
+                              onError={(e) => {
+                                if (item.photoUrl && e.currentTarget.src !== item.photoUrl) {
+                                  e.currentTarget.src = item.photoUrl;
+                                }
+                              }}
                             />
                           </div>
                           <div className="review-card-info">

@@ -4522,6 +4522,16 @@ function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setGamesLoaded(true);
+                  setActiveGameTab("wikimedia");
+                  scrollToPageSection("travel-game-section");
+                }}
+              >
+                Wikimedia 图寻
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setActiveGameTab("fill");
                   scrollToPageSection("travel-game-section");
                 }}
@@ -5022,6 +5032,17 @@ function App() {
             </button>
             <button
               type="button"
+              className={`game-nav-tab-btn ${activeGameTab === "wikimedia" ? "is-active" : ""}`}
+              onClick={() => {
+                setGamesLoaded(true);
+                setActiveGameTab("wikimedia");
+              }}
+            >
+              <Globe2 size={16} />
+              <span>Wikimedia 图寻</span>
+            </button>
+            <button
+              type="button"
               className={`game-nav-tab-btn ${activeGameTab === "fill" ? "is-active" : ""}`}
               onClick={() => {
                 setGamesLoaded(true);
@@ -5059,8 +5080,10 @@ function App() {
               <TravelBattleGame
                 onBackToExplore={() => setActiveGameTab("guess")}
               />
+            ) : activeGameTab === "wikimedia" ? (
+              <TravelGuessGame key="wikimedia" mode="wikimedia" />
             ) : (
-              <TravelGuessGame />
+              <TravelGuessGame key="guess" mode="photo" />
             )}
           </Suspense>
         ) : (

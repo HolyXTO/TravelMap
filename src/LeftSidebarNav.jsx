@@ -204,6 +204,15 @@ export default function LeftSidebarNav({
           },
         },
         {
+          id: "game-wikimedia",
+          title: "Wikimedia 图寻",
+          icon: Globe2,
+          action: () => {
+            if (setActiveGameTab) setActiveGameTab("wikimedia");
+            scrollToPageSection("travel-game-section");
+          },
+        },
+        {
           id: "game-fill",
           title: "地图盲填",
           icon: MapIcon,
